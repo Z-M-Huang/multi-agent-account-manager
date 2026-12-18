@@ -45,6 +45,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+http-range-header = "1.1"
 tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2.3.2"
@@ -75,3 +76,6 @@ tauri-runtime = "=2.12.3"
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Registry"] }
 wry = { version = "=0.57.2", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

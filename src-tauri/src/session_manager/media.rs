@@ -1,0 +1,555 @@
+use super::*;
+use crate::observability::log_event;
+use crate::protocol_client::ProtocolOutcome;
+use crate::protocol_muse::{self as muse, MuseStudioOutcome};
+use crate::sync_bundle::sha256_hex_bytes;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::io::Seek;
+use std::sync::LazyLock;
+
+// Leave room for the JSON and SSE envelopes after Base64 expansion under a 16 MiB event limit.
+pub(crate) const MCP_MAX_BYTES: u64 = 11 * 1024 * 1024;
+static PROCESS: LazyLock<String> = LazyLock::new(|| Uuid::new_v4().to_string());
+type Result<T> = std::result::Result<T, &'static str>;
+
+pub(crate) struct Access {
+  pub models: HashMap<String, AccountKey>,
+  routed: HashSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Prompt {
+  pub model: String,
+  pub prompt: String,
+  pub kind: String,
+  pub idempotency_key: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+  id: String,
+  account: AccountKey,
+  fingerprint: String,
+  process: String,
+  started: u64,
+  status: String,
+  error: Option<String>,
+  files: Vec<Output>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Output {
+  id: String,
+  cache_name: String,
+  mime: String,
+  size: u64,
+  sha256: String,
+}
+
+pub(crate) struct Original {
+  pub file: tokio::fs::File,
+  pub size: u64,
+  pub mime: String,
+  pub name: String,
+  pub sha256: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct Media {
+  pub manager: Arc<SessionManager>,
+  pub app: Option<AppHandle>,
+}
+
+impl Receipt {
+  fn decode(raw: &str, access: &Access) -> Result<Self> {
+    let mut job: Self = serde_json::from_str(raw).map_err(|_| "storage_unavailable")?;
+    if !access.models.values().any(|key| key == &job.account) {
+      return Err("not_found");
+    }
+    if job.process != *PROCESS && matches!(job.status.as_str(), "pending" | "processing" | "retrieving") {
+      job.status = "failed".into();
+      job.error = Some("interrupted".into());
+    }
+    Ok(job)
+  }
+
+  fn log(&self, level: &str, event: &str) {
+    log_event(
+      level,
+      "media",
+      &format!(
+        "request={} provider={} event={event} status={} files={} elapsed_ms={} version={}",
+        self.id,
+        self.account.provider_id.as_str(),
+        self.status,
+        self.files.len(),
+        now_ms().saturating_sub(self.started),
+        env!("CARGO_PKG_VERSION"),
+      ),
+    );
+  }
+
+  async fn update(&mut self, manager: &SessionManager, status: &str, error: Option<&str>) -> Result<()> {
+    self.status = status.into();
+    self.error = error.map(str::to_owned);
+    let payload = serde_json::to_string(self).map_err(|_| "storage_unavailable")?;
+    manager.inner.lock().await.storage.media_receipts(|db| {
+      let count = db.execute("UPDATE media_requests SET payload=?1 WHERE id=?2", params![payload, self.id])?;
+      if count != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+      }
+      Ok(())
+    })?;
+    self.log(if error.is_some() { "ERROR" } else { "INFO" }, error.unwrap_or(status));
+    Ok(())
+  }
+}
+
+impl Access {
+  fn from_store(store: &AccountsStoreFile) -> Self {
+    let mut models = HashMap::new();
+    let mut routed = HashSet::new();
+    let mut seen = HashSet::new();
+    for pool in store.settings.local_gateway.pools.iter().filter(|p| p.enabled) {
+      let alias = &pool.model_alias;
+      // Only the gateway extension can apply a multi-account pool's routing policy.
+      if !seen.insert(alias) || pool.account_keys.len() != 1 {
+        models.remove(alias);
+        routed.insert(alias.clone());
+        continue;
+      }
+      let Some((provider, uuid)) = pool.account_keys[0].split_once(':') else { continue };
+      let Some(pid) = ProviderId::parse(provider) else { continue };
+      if !(pid.is_muse() || pid.is_hark()) || Uuid::parse_str(uuid).is_err() {
+        continue;
+      }
+      if store
+        .accounts
+        .iter()
+        .any(|a| a.provider_id == pid && a.uuid == uuid && a.auth_state == AuthState::Authenticated)
+      {
+        models.insert(alias.clone(), AccountKey { provider_id: pid, uuid: uuid.into() });
+      }
+    }
+    Self { models, routed }
+  }
+}
+
+impl Media {
+  pub async fn authorize(&self, token: &str, desktop_token: &str) -> Option<Access> {
+    use crate::browser_bridge::constant_time_eq;
+    let locked = self.manager.inner.lock().await;
+    let settings = &locked.store.settings;
+    let gateway = &settings.local_gateway;
+    if !settings.local_mcp.enabled
+      || !gateway.enabled
+      || gateway.api_key.trim().is_empty()
+      || constant_time_eq(token, desktop_token)
+      || !constant_time_eq(token, &gateway.api_key)
+    {
+      return None;
+    }
+    Some(Access::from_store(&locked.store))
+  }
+
+  async fn reserve(&self, access: &Access, input: &Prompt) -> Result<(Receipt, bool)> {
+    if access.routed.contains(&input.model) {
+      return Err("gateway_routing_required");
+    }
+    let account = access.models.get(&input.model).ok_or("not_found")?.clone();
+    if input.prompt.trim().is_empty()
+      || input.prompt.len() > 64 * 1024
+      || !matches!(input.kind.as_str(), "image" | "video")
+    {
+      return Err("invalid_request");
+    }
+    let retry = Uuid::parse_str(&input.idempotency_key).map_err(|_| "invalid_request")?.to_string();
+    let job = Receipt {
+      id: format!("req_{}", Uuid::new_v4().simple()),
+      account,
+      fingerprint: sha256_hex_bytes(json!([input.model, input.kind, input.prompt]).to_string().as_bytes()),
+      process: PROCESS.clone(),
+      started: now_ms(),
+      status: "pending".into(),
+      error: None,
+      files: Vec::new(),
+    };
+    let payload = serde_json::to_string(&job).map_err(|_| "storage_unavailable")?;
+    // Reserve before the first provider write. A lost response must never cause another submission.
+    let existing = self.manager.inner.lock().await.storage.media_receipts(|db| {
+      if db.execute(
+        "INSERT INTO media_requests(id,retry_id,payload) VALUES(?1,?2,?3)
+         ON CONFLICT(retry_id) DO NOTHING",
+        params![job.id, retry, payload],
+      )? == 1
+      {
+        return Ok(None);
+      }
+      db.query_row("SELECT payload FROM media_requests WHERE retry_id=?1", params![retry], |row| {
+        row.get::<_, String>(0)
+      })
+      .map(Some)
+    })?;
+    if let Some(raw) = existing {
+      let prior = Receipt::decode(&raw, access)?;
+      if prior.fingerprint != job.fingerprint || prior.account != job.account {
+        return Err("idempotency_conflict");
+      }
+      prior.log("DEBUG", "replay");
+      return Ok((prior, false));
+    }
+    job.log("INFO", "accepted");
+    Ok((job, true))
+  }
+
+  pub async fn submit(&self, access: &Access, input: Prompt) -> Result<Value> {
+    let (mut job, fresh) = self.reserve(access, &input).await?;
+    if !fresh {
+      return self.describe(&job).await;
+    }
+    let response = json!({"request_id":job.id, "status":"pending", "files":[]});
+    let media = self.clone();
+    tokio::spawn(async move {
+      let result = media.generate(&mut job, input).await;
+      let (status, error) = match result {
+        Ok(()) if !job.files.is_empty() => ("completed", None),
+        Ok(()) => ("completed", Some("original_missing")),
+        Err(cause) if job.status == "retrieving" => ("completed", Some(cause)),
+        Err(cause) => ("failed", Some(cause)),
+      };
+      if let Err(cause) = job.update(&media.manager, status, error).await {
+        job.log("ERROR", cause);
+      }
+    });
+    Ok(response)
+  }
+
+  async fn lookup(&self, access: &Access, id: &str) -> Result<Receipt> {
+    let raw = self
+      .manager
+      .inner
+      .lock()
+      .await
+      .storage
+      .media_receipts(|db| {
+        db.query_row("SELECT payload FROM media_requests WHERE id=?1", params![id], |row| row.get::<_, String>(0))
+          .optional()
+      })?
+      .ok_or("not_found")?;
+    Receipt::decode(&raw, access)
+  }
+
+  pub async fn status(&self, access: &Access, id: &str) -> Result<Value> {
+    self.describe(&self.lookup(access, id).await?).await
+  }
+
+  async fn describe(&self, job: &Receipt) -> Result<Value> {
+    let mut files = Vec::new();
+    for file in &job.files {
+      files.push(file.metadata(&job.id, self.open(file).await));
+    }
+    let mut result = json!({"request_id":job.id, "status":job.status, "files":files});
+    if let Some(error) = &job.error {
+      result["error"] = json!(error);
+    }
+    Ok(result)
+  }
+
+  async fn registered(&self, access: &Access, id: &str) -> Result<(String, Output)> {
+    let (request, _) = id.strip_prefix("file_").and_then(|s| s.split_once('_')).ok_or("not_found")?;
+    let job = self.lookup(access, &format!("req_{request}")).await?;
+    let output = job.files.into_iter().find(|f| f.id == id).ok_or("not_found")?;
+    Ok((job.id, output))
+  }
+
+  pub async fn metadata(&self, access: &Access, id: &str) -> Result<Value> {
+    let (request, file) = self.registered(access, id).await?;
+    Ok(file.metadata(&request, self.open(&file).await))
+  }
+
+  pub async fn original(&self, access: &Access, id: &str) -> Result<Original> {
+    let (request, file) = self.registered(access, id).await?;
+    let result = self.open(&file).await;
+    if let Err(cause) = result.as_ref() {
+      log_event("WARN", "media", &format!("request={request} event={cause} expected_bytes={}", file.size));
+    }
+    result
+  }
+
+  async fn open(&self, output: &Output) -> Result<Original> {
+    let path = self
+      .manager
+      .resolve_media_cache_file(self.app.as_ref(), &output.cache_name)
+      .await
+      .map_err(|_| "unavailable")?
+      .ok_or("evicted")?;
+    let size = output.size;
+    let sha256 = output.sha256.clone();
+    let file = tokio::task::spawn_blocking(move || {
+      let meta = path.symlink_metadata().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+          "evicted"
+        } else {
+          "unavailable"
+        }
+      })?;
+      if !meta.is_file() || meta.len() != size {
+        return Err("unavailable");
+      }
+      let mut file = std::fs::File::open(path).map_err(|_| "unavailable")?;
+      use sha2::{Digest, Sha256};
+      let mut hash = Sha256::new();
+      if std::io::copy(&mut file, &mut hash).map_err(|_| "unavailable")? != size
+        || format!("{:x}", hash.finalize()) != sha256
+      {
+        return Err("unavailable");
+      }
+      file.rewind().map_err(|_| "unavailable")?;
+      Ok(file)
+    })
+    .await
+    .map_err(|_| "unavailable")??;
+    Ok(Original {
+      file: tokio::fs::File::from_std(file),
+      size,
+      mime: output.mime.clone(),
+      name: output.filename(),
+      sha256: output.sha256.clone(),
+    })
+  }
+}
+
+impl Output {
+  fn filename(&self) -> String {
+    format!("{}.{}", self.id, SessionManager::safe_media_cache_ext(Some(&self.mime), None, ""))
+  }
+
+  fn metadata(&self, request: &str, opened: Result<Original>) -> Value {
+    let mut value = json!({
+      "id":self.id, "request_id":request, "filename":self.filename(),
+      "mime_type":self.mime, "size_bytes":self.size, "sha256":self.sha256,
+      "status":opened.as_ref().err().copied().unwrap_or("available"),
+    });
+    if opened.is_ok() {
+      if self.size <= MCP_MAX_BYTES {
+        value["resource_uri"] = json!(format!("diehao://media/{}", self.id));
+      } else {
+        value["mcp_error"] = json!("too_large");
+        value["mcp_max_bytes"] = json!(MCP_MAX_BYTES);
+      }
+      value["download_path"] = json!(format!("/v1/files/{}/content", self.id));
+    }
+    value
+  }
+
+  fn cache(root: &Path, request: &str, kind: &str, bytes: &[u8]) -> Result<Self> {
+    if bytes.len() as u64 > muse::MUSE_MAX_LOCAL_STREAM_BYTES {
+      return Err("too_large");
+    }
+    let mime = muse::detect_mime_from_magic(bytes).ok_or("unsupported_original")?;
+    if !mime.starts_with(&format!("{kind}/")) {
+      return Err("unsupported_original");
+    }
+    let ext = SessionManager::safe_media_cache_ext(Some(mime), None, "");
+    let dir = root.join("media_cache");
+    std::fs::create_dir_all(&dir).map_err(|_| "cache_write_failed")?;
+    let cache_name = SessionManager::write_media_cache_file(&dir, ext, bytes).map_err(|_| "cache_write_failed")?;
+    SessionManager::prune_media_cache_dir(&dir);
+    Ok(Self {
+      id: format!("file_{}_{}", request.trim_start_matches("req_"), Uuid::new_v4().simple()),
+      cache_name,
+      mime: mime.into(),
+      size: bytes.len() as u64,
+      sha256: sha256_hex_bytes(bytes),
+    })
+  }
+}
+
+impl Media {
+  async fn generate(&self, job: &mut Receipt, input: Prompt) -> Result<()> {
+    let account_key = job.account.clone();
+    let key = &account_key;
+    let _guard = self.manager.acquire_account_protocol_channel(key).await;
+    let (proxy, timezone, root) = {
+      let locked = self.manager.inner.lock().await;
+      if !locked.store.settings.local_gateway.enabled
+        || !locked.store.settings.local_mcp.enabled
+        || Access::from_store(&locked.store).models.get(&input.model) != Some(key)
+      {
+        return Err("account_unavailable");
+      }
+      let account = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .filter(|a| a.auth_state == AuthState::Authenticated)
+        .ok_or("account_unavailable")?;
+      let proxy =
+        SessionManager::resolve_account_effective_proxy(&locked.store, account).map_err(|_| "proxy_unavailable")?;
+      let timezone = account.timezone.clone().or_else(|| {
+        let pool = account.proxy_pool_id.as_ref()?;
+        locked.store.proxy_pools.iter().find(|p| &p.id == pool)?.timezone.clone()
+      });
+      (proxy, timezone, locked.app_data_dir.clone())
+    };
+    let app = self.app.as_ref().ok_or("account_unavailable")?;
+    let cookie =
+      self.manager.read_protocol_cookie_header_for_key(app, key).await.map_err(|_| "provider_auth_required")?;
+    job.update(&self.manager, "processing", None).await?;
+    let originals = if key.provider_id.is_muse() {
+      self.muse_originals(job, &input, proxy.as_ref(), &cookie).await?
+    } else if key.provider_id.is_hark() {
+      let reply =
+        match crate::protocol_hark::send_media_request(proxy.as_ref(), &cookie, timezone.as_deref(), &input.prompt)
+          .await
+        {
+          ProtocolOutcome::Ok(reply) => reply,
+          ProtocolOutcome::NeedsApproval { .. } => return Err("approval_required"),
+          ProtocolOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
+          ProtocolOutcome::FallbackWebView(_) => return Err("provider_failed"),
+        };
+      job.update(&self.manager, "retrieving", None).await?;
+      let mut outputs = Vec::new();
+      for item in reply.media.into_iter().filter(|m| m.kind == input.kind).take(10) {
+        outputs.push(provider_original(&item, &key.provider_id, proxy.as_ref(), &cookie).await);
+      }
+      outputs
+    } else {
+      return Err("unsupported_provider");
+    };
+    self.cache_originals(job, root, input.kind, originals).await
+  }
+
+  async fn cache_originals(
+    &self,
+    job: &mut Receipt,
+    root: PathBuf,
+    kind: String,
+    originals: Vec<Result<Vec<u8>>>,
+  ) -> Result<()> {
+    let request = job.id.clone();
+    let (files, failure) = tokio::task::spawn_blocking(move || {
+      let mut files = Vec::new();
+      let mut failure = None;
+      for original in originals {
+        match original.and_then(|bytes| Output::cache(&root, &request, &kind, &bytes)) {
+          Ok(file) => files.push(file),
+          Err(cause) => failure = Some(cause),
+        }
+      }
+      (files, failure)
+    })
+    .await
+    .map_err(|_| "cache_write_failed")?;
+    job.files = files;
+    failure.map_or(Ok(()), Err)
+  }
+
+  async fn muse_originals(
+    &self,
+    job: &mut Receipt,
+    input: &Prompt,
+    proxy: Option<&Url>,
+    cookie: &str,
+  ) -> Result<Vec<Result<Vec<u8>>>> {
+    let node = Uuid::new_v4().to_string();
+    let outcome = muse::submit_media_turn(muse::MuseStudioSendParams {
+      account_uuid: job.account.uuid.clone(),
+      proxy_url: proxy.cloned(),
+      cookie_header: cookie.into(),
+      session_id: None,
+      session_title: "Diehao Media".into(),
+      request_node_id: node.clone(),
+      prompt: input.prompt.clone(),
+      attachments: Vec::new(),
+      hard_timeout_secs: 600,
+      allow_thumbnail_fallback: false,
+      max_media_bytes: muse::MUSE_MAX_LOCAL_STREAM_BYTES as usize,
+      auto_approve: false,
+      expected_media_kind: Some(input.kind.clone()),
+    })
+    .await;
+    let session = match outcome {
+      MuseStudioOutcome::Completed { session_id, .. } => {
+        job.update(&self.manager, "retrieving", None).await?;
+        session_id
+      }
+      MuseStudioOutcome::NeedsVerify { session_id, .. } => {
+        job.log("WARN", "submission_unconfirmed");
+        session_id
+      }
+      MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
+      MuseStudioOutcome::NeedsApproval { .. } => return Err("approval_required"),
+      MuseStudioOutcome::FailedBeforeSubmit(_) => return Err("provider_failed"),
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    for attempt in 1..=120 {
+      let outcome =
+        tokio::time::timeout_at(deadline, muse::read_media_turn(proxy, cookie, &session, &node, &input.kind))
+          .await
+          .map_err(|_| "original_timeout")?;
+      match outcome {
+        MuseStudioOutcome::Completed { media, .. } => {
+          if job.status != "retrieving" {
+            job.update(&self.manager, "retrieving", None).await?;
+          }
+          let outputs: Vec<_> = media
+            .into_iter()
+            .map(|m| {
+              let reason =
+                if m.download_error.as_deref() == Some("too_large") { "too_large" } else { "original_missing" };
+              m.bytes.ok_or(reason)
+            })
+            .collect();
+          if !outputs.contains(&Err("original_missing")) || attempt == 120 {
+            return Ok(outputs);
+          }
+        }
+        MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
+        MuseStudioOutcome::NeedsApproval { .. } => return Err("approval_required"),
+        MuseStudioOutcome::FailedBeforeSubmit(_) => return Err("provider_failed"),
+        MuseStudioOutcome::NeedsVerify { .. } => {}
+      }
+      if attempt == 1 || attempt % 12 == 0 {
+        job.log("DEBUG", &format!("awaiting_original attempt={attempt}"));
+      }
+      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+    Err("original_timeout")
+  }
+}
+
+async fn provider_original(
+  item: &GroupMediaAttachment,
+  provider: &ProviderId,
+  proxy: Option<&Url>,
+  cookie: &str,
+) -> Result<Vec<u8>> {
+  if item.url.starts_with("data:") {
+    if item
+      .url
+      .split_once(',')
+      .is_some_and(|(_, payload)| payload.trim().len() > media_cache::INLINE_LIMIT.div_ceil(3) * 4)
+    {
+      return Err("too_large");
+    }
+    let (_, bytes) = SessionManager::decode_data_url_bytes(&item.url).ok_or("original_missing")?;
+    return if bytes.len() <= media_cache::INLINE_LIMIT { Ok(bytes) } else { Err("too_large") };
+  }
+  if !item.url.starts_with("https://") {
+    return Err("original_missing");
+  }
+  let mut response =
+    crate::protocol_client::fetch_media_response(proxy, provider, cookie, &item.url).await.ok_or("original_missing")?;
+  read_provider_response(&mut response, &item.kind).await
+}
+
+async fn read_provider_response(response: &mut reqwest::Response, kind: &str) -> Result<Vec<u8>> {
+  crate::protocol_client::read_original_response(response, media_cache::http_media_limit(kind)).await
+}
+
+#[cfg(test)]
+mod tests;

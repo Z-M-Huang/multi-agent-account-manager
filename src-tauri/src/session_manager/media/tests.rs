@@ -1,0 +1,564 @@
+use super::*;
+use crate::browser_bridge::generate_bridge_token;
+use crate::storage::LocalGatewayPool;
+use base64::Engine;
+use reqwest::{Client, RequestBuilder};
+use std::fs;
+use std::io::Write;
+use tempfile::TempDir;
+
+struct Fixture {
+  root: TempDir,
+  media: Media,
+  access: Access,
+  base: String,
+  api: String,
+  desktop: String,
+  client: Client,
+}
+
+fn prompt(model: &str, kind: &str) -> Value {
+  json!({"model":model,"kind":kind,"prompt":"fixture-only prompt","idempotency_key":Uuid::new_v4().to_string()})
+}
+
+impl Fixture {
+  async fn start() -> Self {
+    let root = TempDir::new().unwrap();
+    let media = Media { manager: Arc::new(SessionManager::new(root.path().into())), app: None };
+    let api = generate_bridge_token();
+    let desktop = generate_bridge_token();
+    {
+      let mut locked = media.manager.inner.lock().await;
+      let store = &mut locked.store;
+      store.settings.local_mcp.enabled = true;
+      store.settings.local_gateway.enabled = true;
+      store.settings.local_gateway.api_key = api.clone();
+      for (model, provider) in [("muse", "muse"), ("hark", "hark"), ("muse-alt", "muse")] {
+        let uuid = Uuid::new_v4().to_string();
+        let mut acc = super::super::tests::make_test_account(ProviderId::parse(provider).unwrap(), &uuid, model);
+        acc.auth_state = AuthState::Authenticated;
+        store.accounts.push(acc);
+        store.settings.local_gateway.pools.push(LocalGatewayPool {
+          id: model.into(),
+          name: model.into(),
+          model_alias: model.into(),
+          enabled: true,
+          strategy: Default::default(),
+          account_keys: vec![format!("{provider}:{uuid}")],
+        });
+      }
+    }
+    let access = media.authorize(&api, &desktop).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let context = media.clone();
+    let token = desktop.clone();
+    tokio::spawn(async move {
+      loop {
+        let (socket, _) = listener.accept().await.unwrap();
+        let ctx = context.clone();
+        let key = token.clone();
+        tokio::spawn(async move {
+          crate::mcp_bridge::handle_local_mcp_http(socket, ctx, &key).await.unwrap();
+        });
+      }
+    });
+    let client = crate::platform::new_reqwest_client_builder().no_proxy().build().unwrap();
+    Self { root, media, access, base, api, desktop, client }
+  }
+
+  fn get(&self, path: &str) -> RequestBuilder {
+    self.client.get(format!("{}{path}", self.base)).bearer_auth(&self.api)
+  }
+
+  async fn rpc(&self, method: &str, params: Value) -> Value {
+    let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    self
+      .client
+      .post(format!("{}/media/mcp", self.base))
+      .bearer_auth(&self.api)
+      .json(&req)
+      .send()
+      .await
+      .unwrap()
+      .error_for_status()
+      .unwrap()
+      .json()
+      .await
+      .unwrap()
+  }
+
+  async fn complete(&self, input: &Value, originals: Vec<Vec<u8>>) -> Receipt {
+    let request = serde_json::from_value(input.clone()).unwrap();
+    let (mut job, fresh) = self.media.reserve(&self.access, &request).await.unwrap();
+    assert!(fresh);
+    job.update(&self.media.manager, "retrieving", None).await.unwrap();
+    self.finish(job, request.kind, originals).await
+  }
+
+  async fn finish(&self, mut job: Receipt, kind: String, originals: Vec<Vec<u8>>) -> Receipt {
+    self
+      .media
+      .cache_originals(&mut job, self.root.path().into(), kind, originals.into_iter().map(Ok).collect())
+      .await
+      .unwrap();
+    job.update(&self.media.manager, "completed", None).await.unwrap();
+    job
+  }
+}
+
+#[tokio::test]
+async fn cached_reads_follow_the_original_request_while_both_muse_accounts_are_busy() {
+  let f = Fixture::start().await;
+  let png = |shade| {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::GrayImage::from_pixel(1, 1, image::Luma([shade])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
+  };
+  let (black, white) = (png(0), png(255));
+  let input: Prompt = serde_json::from_value(prompt("muse", "image")).unwrap();
+  let (mut first, fresh) = f.media.reserve(&f.access, &input).await.unwrap();
+  assert!(fresh);
+  first.update(&f.media.manager, "retrieving", None).await.unwrap();
+  let second = f.complete(&prompt("muse-alt", "image"), vec![white.clone()]).await;
+  let pending = f.get(&format!("/v1/requests/{}", first.id)).send().await.unwrap().json::<Value>().await.unwrap();
+  assert_eq!(pending["status"], "retrieving");
+  assert_eq!(pending["files"], json!([]));
+  let first = f.finish(first, input.kind, vec![black.clone()]).await;
+  assert_eq!(first.account, f.access.models["muse"]);
+  assert_eq!(second.account, f.access.models["muse-alt"]);
+  assert_ne!(first.account, second.account);
+
+  {
+    let mut locked = f.media.manager.inner.lock().await;
+    let pools = &mut locked.store.settings.local_gateway.pools;
+    pools[0].model_alias = "muse-alt".into();
+    pools[2].model_alias = "muse".into();
+  }
+  let _first = f.media.manager.acquire_account_protocol_channel(&first.account).await.unwrap();
+  let _second = f.media.manager.acquire_account_protocol_channel(&second.account).await.unwrap();
+  tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    for (job, expected) in [(&first, &black), (&second, &white)] {
+      let list = f.rpc("tools/call", json!({"name":"list_attachments","arguments":{"request_id":job.id}})).await;
+      assert!(!list.to_string().contains(&job.account.uuid));
+      let info = &list["result"]["structuredContent"]["files"][0];
+      assert_eq!(info["id"], job.files[0].id);
+      assert_eq!(info["sha256"], sha256_hex_bytes(expected));
+      let uri = &info["resource_uri"];
+      let reply = f.rpc("resources/read", json!({"uri":uri})).await;
+      let blob = reply["result"]["contents"][0]["blob"].as_str().unwrap();
+      assert_eq!(&base64::engine::general_purpose::STANDARD.decode(blob).unwrap(), expected);
+      let http = f.get(info["download_path"].as_str().unwrap()).send().await.unwrap();
+      assert_eq!(http.bytes().await.unwrap().as_ref(), expected.as_slice());
+    }
+  })
+  .await
+  .expect("cached reads must not wait on either provider channel");
+
+  f.media.manager.inner.lock().await.store.settings.local_gateway.pools[0].enabled = false;
+  let file = &first.files[0].id;
+  let denied = f.rpc("resources/read", json!({"uri":format!("diehao://media/{file}")})).await;
+  assert_eq!(denied["error"]["message"], "not_found");
+  let range = f.get(&format!("/v1/files/{file}/content")).header("Range", "bytes=0-1").send().await.unwrap();
+  assert_eq!(range.status(), 404);
+  assert_eq!(f.get(&format!("/v1/files/{}/content", second.files[0].id)).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn multi_account_submissions_require_the_gateway_before_reserving_a_job() {
+  use crate::storage::GatewayRoutingStrategy::{Failover, RoundRobin};
+
+  let f = Fixture::start().await;
+  {
+    let mut locked = f.media.manager.inner.lock().await;
+    let pools = &mut locked.store.settings.local_gateway.pools;
+    let second = pools[2].account_keys[0].clone();
+    pools[0].account_keys.push(second);
+  }
+  for strategy in [RoundRobin, Failover] {
+    f.media.manager.inner.lock().await.store.settings.local_gateway.pools[0].strategy = strategy;
+    let input = prompt("muse", "video");
+    let mcp = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input})).await;
+    assert_eq!(mcp["result"]["isError"], true);
+    assert_eq!(mcp["result"]["content"][0]["text"], "gateway_routing_required");
+    let http = f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.api).json(&input).send().await.unwrap();
+    assert_eq!(http.status(), 400);
+    assert_eq!(http.json::<Value>().await.unwrap()["error"], "gateway_routing_required");
+  }
+  let locked = f.media.manager.inner.lock().await;
+  let count: i64 = locked
+    .storage
+    .media_receipts(|db| db.query_row("SELECT count(*) FROM media_requests", [], |row| row.get(0)))
+    .unwrap();
+  assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn modern_discovery_and_reads_require_matching_headers() {
+  let f = Fixture::start().await;
+  let job = f.complete(&prompt("muse", "image"), vec![b"\x89PNG\r\n\x1a\nfixture".to_vec()]).await;
+  let uri = format!("diehao://media/{}", job.files[0].id);
+  let rpc = |method: &str, mut params: Value| {
+    params["_meta"] = json!({
+      "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    f.client
+      .post(format!("{}/media/mcp", f.base))
+      .bearer_auth(&f.api)
+      .header("MCP-Protocol-Version", "2026-07-28")
+      .header("Mcp-Method", method)
+      .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+  };
+  for method in ["server/discover", "tools/list", "resources/list", "resources/templates/list", "resources/read"] {
+    let req = if method == "resources/read" {
+      rpc(method, json!({"uri":uri})).header("Mcp-Name", &uri)
+    } else {
+      rpc(method, json!({}))
+    };
+    let reply: Value = req.send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let result = &reply["result"];
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["ttlMs"], 0);
+    assert_eq!(result["cacheScope"], "private");
+    if method == "resources/read" {
+      assert_eq!(result["contents"][0]["uri"], uri);
+    }
+  }
+  let mismatch = rpc("resources/read", json!({"uri":uri})).header("Mcp-Name", "different").send().await.unwrap();
+  assert_eq!(mismatch.status(), 400);
+  let legacy = f.rpc("tools/list", json!({})).await;
+  assert!(legacy["result"].get("resultType").is_none());
+}
+
+#[tokio::test]
+async fn shared_authority_and_idempotent_submission() {
+  let f = Fixture::start().await;
+  let list = f.rpc("tools/list", json!({})).await;
+  let tools = list["result"]["tools"].as_array().unwrap();
+  assert_eq!(tools.len(), 4);
+  assert!(tools.iter().all(|t| !t["name"].as_str().unwrap().starts_with("desktop")));
+  let init = f.rpc("initialize", json!({"protocolVersion":"2025-06-18"})).await;
+  assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+  assert!(init["result"]["capabilities"]["resources"].is_object());
+  let template = f.rpc("resources/templates/list", json!({})).await;
+  assert_eq!(template["result"]["resourceTemplates"][0]["uriTemplate"], "diehao://media/{file_id}");
+  let desktop = format!("{}/mcp", f.base);
+  let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+  let status = f.client.post(&desktop).bearer_auth(&f.api).json(&request).send().await.unwrap().status();
+  assert_eq!(status, 401);
+  let control: Value =
+    f.client.post(&desktop).bearer_auth(&f.desktop).json(&request).send().await.unwrap().json().await.unwrap();
+  assert!(control.to_string().contains("desktop_browser"));
+  assert!(!control.to_string().contains("send_prompt"));
+
+  let mut input = prompt("muse", "video");
+  let guard = f.media.manager.acquire_account_protocol_channel(&f.access.models["muse"]).await;
+  let rpc = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input}));
+  let post = f.client.post(format!("{}/v1/requests", f.base)).header("X-API-Key", &f.api).json(&input);
+  let (mcp, http) = tokio::join!(rpc, post.send());
+  let first: Value = http.unwrap().json().await.unwrap();
+  let request_id = first["request_id"].as_str().unwrap();
+  assert_eq!(mcp["result"]["structuredContent"]["request_id"], request_id);
+  assert_eq!(first["status"], "pending");
+  let pending = f.rpc("tools/call", json!({"name":"get_request_status","arguments":{"request_id":request_id}})).await;
+  assert_eq!(pending["result"]["structuredContent"], first);
+  let mut invalid = input.clone();
+  invalid["url"] = json!("https://example.org/untrusted");
+  let bad = f.rpc("tools/call", json!({"name":"send_prompt","arguments":invalid})).await;
+  assert_eq!(bad["result"]["content"][0]["text"], "invalid_request");
+  drop(guard);
+  let _settled = f.media.manager.acquire_account_protocol_channel(&f.access.models["muse"]).await;
+  input["prompt"] = json!("different");
+  let conflict =
+    f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.api).json(&input).send().await.unwrap();
+  assert_eq!(conflict.status(), 409);
+  let status = f.get(&format!("/v1/requests/{request_id}")).send().await.unwrap().json::<Value>().await.unwrap();
+  assert_eq!(status["error"], "account_unavailable");
+  let (logs, _) = crate::observability::read_sanitized_logs(256 * 1024);
+  let events: Vec<_> = logs.lines().filter(|l| l.contains(request_id)).collect();
+  assert_eq!(events.iter().filter(|e| e.contains("event=accepted")).count(), 1);
+  assert!(events.iter().any(|e| e.contains("[ERROR]") && e.contains("event=account_unavailable")));
+  assert!(events.iter().any(|e| e.contains("event=replay")));
+  assert!(!logs.contains(&f.api) && !logs.contains("fixture-only prompt"));
+  for line in events {
+    println!("{line}");
+  }
+  let mut locked = f.media.manager.inner.lock().await;
+  let pools = &mut locked.store.settings.local_gateway.pools;
+  let another = pools[1].account_keys[0].clone();
+  pools[0].account_keys.push(another);
+  drop(locked);
+  let denied = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input})).await;
+  assert_eq!(denied["result"]["content"][0]["text"], "gateway_routing_required");
+}
+
+#[tokio::test]
+async fn reopened_receipts_never_resubmit_or_reassign_outputs() {
+  let f = Fixture::start().await;
+  f.media.manager.inner.lock().await.persist().unwrap();
+  let done = prompt("muse", "image");
+  let saved = f.complete(&done, vec![b"\x89PNG\r\n\x1a\nfixture".to_vec()]).await;
+  let pending: Prompt = serde_json::from_value(prompt("hark", "video")).unwrap();
+  let (mut job, fresh) = f.media.reserve(&f.access, &pending).await.unwrap();
+  assert!(fresh);
+  job.process = Uuid::new_v4().to_string();
+  job.update(&f.media.manager, "processing", None).await.unwrap();
+
+  let reopened = Media { manager: Arc::new(SessionManager::new(f.root.path().into())), app: None };
+  let access = reopened.authorize(&f.api, &f.desktop).await.unwrap();
+  let reply = reopened.submit(&access, pending).await.unwrap();
+  assert_eq!(reply["request_id"], job.id);
+  assert_eq!(reply["status"], "failed");
+  assert_eq!(reply["error"], "interrupted");
+  let replay = reopened.submit(&access, serde_json::from_value(done.clone()).unwrap()).await.unwrap();
+  assert_eq!(replay["request_id"], saved.id);
+  assert_eq!(replay["files"][0]["id"], saved.files[0].id);
+  assert_eq!(replay["files"][0]["status"], "available");
+  {
+    let mut locked = reopened.manager.inner.lock().await;
+    let pools = &mut locked.store.settings.local_gateway.pools;
+    pools[0].account_keys = pools[1].account_keys.clone();
+  }
+  let changed = reopened.authorize(&f.api, &f.desktop).await.unwrap();
+  assert_eq!(reopened.metadata(&changed, &saved.files[0].id).await.unwrap_err(), "not_found");
+  assert_eq!(reopened.submit(&changed, serde_json::from_value(done).unwrap()).await.unwrap_err(), "not_found");
+}
+
+#[tokio::test]
+async fn registration_permissions_ranges_corruption_and_pruning() {
+  let f = Fixture::start().await;
+  let png = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+  let a = prompt("muse", "image");
+  let b = prompt("hark", "image");
+  let (a, b) = tokio::join!(f.complete(&a, vec![png.clone(), png.clone()]), f.complete(&b, vec![png.clone()]));
+  assert_ne!(a.account, b.account);
+  assert_ne!(a.files[0].id, b.files[0].id);
+  let file = &a.files[0];
+  let path = format!("/v1/files/{}/content", file.id);
+  let uri = format!("diehao://media/{}", file.id);
+  let listing = f.rpc("tools/call", json!({"name":"list_attachments","arguments":{"request_id":a.id}})).await;
+  assert_eq!(listing["result"]["structuredContent"]["files"].as_array().unwrap().len(), 2);
+  assert_eq!(listing["result"]["content"][1]["type"], "resource_link");
+  assert_eq!(listing["result"]["content"][1]["uri"], uri);
+  assert!(!listing.to_string().contains(&file.cache_name));
+  let http = f.get(&format!("/v1/requests/{}/files", a.id)).send().await.unwrap().json::<Value>().await.unwrap();
+  assert_eq!(listing["result"]["structuredContent"], http);
+  let denied_rpc = f
+    .client
+    .post(format!("{}/media/mcp", f.base))
+    .bearer_auth(&f.desktop)
+    .json(&json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":uri}}))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(denied_rpc.status(), 401);
+  assert_eq!(f.get(&path).header("Origin", "https://example.org").send().await.unwrap().status(), 401);
+  let denied = f
+    .client
+    .get(format!("{}{path}", f.base))
+    .bearer_auth(&f.desktop)
+    .header("Range", "bytes=0-1")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(denied.status(), 401);
+  assert_eq!(f.client.get(format!("{}{path}", f.base)).send().await.unwrap().status(), 401);
+  for range in ["bytes=99-", "bytes=8-3", "bytes=-0", "bytes=invalid"] {
+    let response = f.get(&path).header("Range", range).send().await.unwrap();
+    assert_eq!(response.status(), 416);
+    assert_eq!(response.headers()["content-range"], format!("bytes */{}", png.len()));
+  }
+  for (range, bytes) in [
+    ("bytes=0-2", &png[..3]),
+    ("bytes=-2", &png[png.len() - 2..]),
+    ("bytes=3-999", &png[3..]),
+    ("bytes=-999", &png[..]),
+  ] {
+    let response = f.get(&path).header("Range", range).send().await.unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+  }
+  let response = f.get(&path).header("If-Range", "\"wrong\"").header("Range", "bytes=2-").send().await.unwrap();
+  assert_eq!(response.status(), 200);
+  assert_eq!(response.bytes().await.unwrap().as_ref(), png.as_slice());
+  let multi = f.get(&path).header("Range", "bytes=0-1,4-5").send().await.unwrap();
+  assert_eq!(multi.status(), 200);
+  assert_eq!(multi.bytes().await.unwrap().as_ref(), png.as_slice());
+  let mut partial = f.get(&path).header("Range", "bytes=0-7").send().await.unwrap();
+  assert_eq!(read_provider_response(&mut partial, "image").await, Err("original_missing"));
+  let bad = f.rpc("resources/read", json!({"uri":"diehao://media/../../accounts.db"})).await;
+  assert_eq!(bad["error"]["message"], "not_found");
+
+  let dir = f.root.path().join("media_cache");
+  let cached = dir.join(&file.cache_name);
+  fs::write(&cached, vec![0; png.len()]).unwrap();
+  assert_eq!(f.get(&path).send().await.unwrap().status(), 503);
+  fs::File::open(&cached).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+  for n in 0..401 {
+    fs::write(dir.join(n.to_string()), b"test").unwrap();
+  }
+  SessionManager::prune_media_cache_dir(&dir);
+  assert!(!cached.exists());
+  assert_eq!(f.get(&path).send().await.unwrap().status(), 410);
+  assert_eq!(f.rpc("resources/read", json!({"uri":uri})).await["error"]["message"], "evicted");
+  f.media.manager.inner.lock().await.store.settings.local_gateway.pools[0].enabled = false;
+  assert_eq!(f.get(&path).send().await.unwrap().status(), 404);
+  assert_eq!(f.rpc("resources/read", json!({"uri":uri})).await["error"]["message"], "not_found");
+  assert_eq!(f.get(&format!("/v1/requests/{}/files", a.id)).send().await.unwrap().status(), 404);
+  assert_eq!(f.get(&format!("/v1/files/{}", b.files[0].id)).send().await.unwrap().status(), 200);
+  f.media.manager.inner.lock().await.store.settings.local_gateway.enabled = false;
+  assert_eq!(f.get(&path).send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn ingestion_limits_are_independent_of_transport() {
+  for size in [15 * 1024 * 1024 - 1, 15 * 1024 * 1024, 15 * 1024 * 1024 + 1] {
+    let data = base64::engine::general_purpose::STANDARD.encode(vec![1; size]);
+    let item: GroupMediaAttachment = serde_json::from_value(json!({
+      "kind":"video", "url":format!("data:video/mp4;base64,{data}")
+    }))
+    .unwrap();
+    let result = provider_original(&item, &ProviderId::hark(), None, "").await;
+    if size <= 15 * 1024 * 1024 {
+      assert_eq!(result.unwrap().len(), size);
+    } else {
+      assert_eq!(result.unwrap_err(), "too_large");
+    }
+  }
+  for size in [25 * 1024 * 1024 - 1, 25 * 1024 * 1024, 25 * 1024 * 1024 + 1] {
+    let mut response = reqwest::Response::from(tauri::http::Response::new(vec![1u8; size]));
+    let result = read_provider_response(&mut response, "video").await;
+    if size <= 25 * 1024 * 1024 {
+      assert_eq!(result.unwrap().len(), size);
+    } else {
+      assert_eq!(result.unwrap_err(), "too_large");
+    }
+  }
+}
+
+fn verify(path: &Path, file: &Output, transport: &str) {
+  assert_eq!(fs::metadata(path).unwrap().len(), file.size);
+  let hash = sha256_hex_bytes(&fs::read(path).unwrap());
+  assert_eq!(hash, file.sha256);
+  println!("{transport} bytes={} sha256={hash}", file.size);
+}
+
+#[tokio::test]
+#[ignore = "set DIEHAO_MEDIA_FIXTURES to the directory described in docs/media.md"]
+async fn provider_originals() {
+  let f = Fixture::start().await;
+  let inputs = PathBuf::from(std::env::var_os("DIEHAO_MEDIA_FIXTURES").unwrap());
+  for name in ["image.png", "8.mp4", "15.mp4", "25.mp4", "50.mp4", "100.mp4"] {
+    let kind = if name == "image.png" { "image" } else { "video" };
+    let original = fs::read(inputs.join(name)).unwrap();
+    let sha = sha256_hex_bytes(&original);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&original);
+    let decoded = muse::decode_studio_inline(&encoded, muse::MUSE_MAX_LOCAL_STREAM_BYTES as usize).unwrap();
+    drop(encoded);
+    let job = f.complete(&prompt("muse", kind), vec![decoded]).await;
+    let file = &job.files[0];
+    assert_eq!(file.sha256, sha);
+    let mut response = f.get(&format!("/v1/files/{}/content", file.id)).send().await.unwrap();
+    let checked = read_provider_response(&mut response, kind).await;
+    if original.len() <= media_cache::http_media_limit(kind) {
+      let saved = f.complete(&prompt("hark", kind), vec![checked.unwrap()]).await;
+      assert_eq!(saved.files[0].sha256, sha);
+    } else {
+      assert_eq!(checked.unwrap_err(), "too_large");
+      // A known oversized response must be rejected from its headers, before reading any bytes.
+      assert_eq!(response.bytes().await.unwrap().len(), original.len());
+    }
+    println!("provider {name} bytes={} sha256={sha}", original.len());
+  }
+}
+
+#[tokio::test]
+#[ignore = "set DIEHAO_MEDIA_FIXTURES to the directory described in docs/media.md"]
+async fn saved_originals() {
+  let f = Fixture::start().await;
+  let inputs = PathBuf::from(std::env::var_os("DIEHAO_MEDIA_FIXTURES").unwrap());
+  let workspace = TempDir::new().unwrap();
+  let mut manifest = Vec::new();
+  for name in ["image.png", "8.mp4", "11.mp4", "11-plus-one.mp4", "15.mp4", "25.mp4", "50.mp4", "100.mp4"] {
+    let kind = if name == "image.png" { "image" } else { "video" };
+    let bytes = fs::read(inputs.join(name)).unwrap();
+    let expected = sha256_hex_bytes(&bytes);
+    let size = bytes.len() as u64;
+    if kind == "video" {
+      let target = if name == "11-plus-one.mp4" {
+        MCP_MAX_BYTES + 1
+      } else {
+        name.trim_end_matches(".mp4").parse::<u64>().unwrap() * 1024 * 1024
+      };
+      assert_eq!(size, target);
+    }
+    let job = f.complete(&prompt("muse", kind), vec![bytes]).await;
+    let file = &job.files[0];
+    assert_eq!(file.size, size);
+    assert_eq!(file.sha256, expected);
+    let path = format!("/v1/files/{}", file.id);
+    let info: Value = f.get(&path).send().await.unwrap().json().await.unwrap();
+    let tool = f.rpc("tools/call", json!({"name":"get_attachment","arguments":{"file_id":file.id}})).await;
+    assert_eq!(tool["result"]["structuredContent"], info);
+    assert_eq!(info["sha256"], expected);
+    let download = info["download_path"].as_str().unwrap();
+    let full = f.get(download).send().await.unwrap();
+    assert_eq!(full.status(), 200);
+    assert_eq!(full.headers()["content-type"], file.mime);
+    assert_eq!(full.content_length(), Some(size));
+    assert_eq!(full.headers()["accept-ranges"], "bytes");
+    assert_eq!(full.headers()["content-disposition"], format!("attachment; filename=\"{}\"", file.filename()));
+    let dest = workspace.path().join(name);
+    fs::write(&dest, full.bytes().await.unwrap()).unwrap();
+    verify(&dest, file, "http");
+    let split = size / 3;
+    let mut saved = fs::File::create(&dest).unwrap();
+    for (start, end) in [(0, split - 1), (split, size - 1)] {
+      let range = if start == 0 { format!("bytes=0-{end}") } else { format!("bytes={start}-") };
+      let partial =
+        f.get(download).header("Range", range).header("If-Range", format!("\"{expected}\"")).send().await.unwrap();
+      assert_eq!(partial.status(), 206);
+      assert_eq!(partial.headers()["content-range"], format!("bytes {start}-{end}/{size}"));
+      assert_eq!(partial.content_length(), Some(end - start + 1));
+      saved.write_all(&partial.bytes().await.unwrap()).unwrap();
+    }
+    drop(saved);
+    verify(&dest, file, "resumed");
+    let uri = format!("diehao://media/{}", file.id);
+    let rpc = f.rpc("resources/read", json!({"uri":uri})).await;
+    if size <= MCP_MAX_BYTES {
+      assert_eq!(info["resource_uri"], uri);
+      let contents = rpc["result"]["contents"].as_array().unwrap();
+      assert_eq!(contents.len(), 1);
+      assert_eq!(contents[0]["uri"], uri);
+      assert_eq!(contents[0]["mimeType"], file.mime);
+      let raw = base64::engine::general_purpose::STANDARD.decode(contents[0]["blob"].as_str().unwrap()).unwrap();
+      fs::write(&dest, raw).unwrap();
+      verify(&dest, file, "mcp");
+    } else {
+      assert!(info.get("resource_uri").is_none());
+      assert_eq!(info["mcp_error"], "too_large");
+      assert_eq!(info["mcp_max_bytes"], MCP_MAX_BYTES);
+      assert_eq!(tool["result"]["content"].as_array().unwrap().len(), 1);
+      assert_eq!(rpc["error"]["message"], "too_large");
+      assert_eq!(rpc["error"]["data"]["download_path"], download);
+      println!("mcp too_large bytes={size} http=true");
+    }
+    manifest.push(json!({"name":name,"uri":uri,"sha256":expected,"size":size,"id":file.id}));
+  }
+  if let Some(client) = std::env::var_os("DIEHAO_MEDIA_TEST_CLIENT") {
+    let status = tokio::task::spawn_blocking(move || {
+      std::process::Command::new(client)
+        .current_dir(workspace.path())
+        .env("TEST_MEDIA_URL", format!("{}/media/mcp", f.base))
+        .env("TEST_MEDIA_BEARER", f.api)
+        .env("TEST_MEDIA_FILES", json!(manifest).to_string())
+        .status()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(status.success());
+  }
+}

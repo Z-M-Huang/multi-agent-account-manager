@@ -28,7 +28,7 @@ const MUSE_INLINE_SINGLE_IMAGE_MAX: usize = 2 * 1024 * 1024;
 const MUSE_INLINE_TOTAL_IMAGE_MAX: usize = 3 * 1024 * 1024;
 const MUSE_SINGLE_WRITE_FALLBACK_MAX: usize = 8 * 1024 * 1024;
 #[cfg_attr(not(desktop), allow(dead_code))]
-const MUSE_MAX_LOCAL_STREAM_BYTES: u64 = 200 * 1024 * 1024;
+pub(crate) const MUSE_MAX_LOCAL_STREAM_BYTES: u64 = 200 * 1024 * 1024;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
@@ -1409,6 +1409,23 @@ impl MuseNoiseConn {
 
     let mut resp_status = 200u64;
     let mut resp_bytes = Vec::new();
+    let is_file = path.starts_with("/fs/raw/") || path == "/fs/read";
+    let append = |out: &mut Vec<u8>, chunk: &[u8]| -> Result<(), String> {
+      if is_file {
+        let max = MUSE_MAX_LOCAL_STREAM_BYTES as usize;
+        // /fs/read can wrap Base64 in a JSON envelope.
+        let limit = if out.first().or(chunk.first()) == Some(&b'{') {
+          max.div_ceil(3) * 4 + 64 * 1024
+        } else {
+          max
+        };
+        if out.len().saturating_add(chunk.len()) > limit {
+          return Err("too_large".into());
+        }
+      }
+      out.extend_from_slice(chunk);
+      Ok(())
+    };
     let start = tokio::time::Instant::now();
     let total_deadline = start + total_timeout;
     let mut idle_deadline = start + idle_timeout;
@@ -1432,7 +1449,7 @@ impl MuseNoiseConn {
         } => {
           if stream_id == target_sid {
             resp_status = status;
-            resp_bytes.extend_from_slice(&body);
+            append(&mut resp_bytes, &body)?;
             idle_deadline = tokio::time::Instant::now() + idle_timeout;
             if end_body {
               break;
@@ -1463,7 +1480,7 @@ impl MuseNoiseConn {
           end_body,
         } => {
           if stream_id == target_sid {
-            resp_bytes.extend_from_slice(&data);
+            append(&mut resp_bytes, &data)?;
             idle_deadline = tokio::time::Instant::now() + idle_timeout;
             if end_body {
               break;
@@ -1518,9 +1535,9 @@ impl MuseNoiseConn {
     raw_path: &str,
     max_bytes: usize,
     allow_thumbnail: bool,
-  ) -> Option<(Vec<u8>, Option<String>)> {
+  ) -> Result<(Vec<u8>, Option<String>), &'static str> {
     let Some(rel) = normalize_muse_daemon_rel_path(raw_path) else {
-      return None;
+      return Err("original_missing");
     };
     let mut cand_paths = Vec::new();
     cand_paths.push(rel.clone());
@@ -1534,9 +1551,9 @@ impl MuseNoiseConn {
     let mut seen_cand_paths = HashSet::new();
     cand_paths.retain(|p| seen_cand_paths.insert(p.clone()));
 
-    let extract_payload_bytes = |bytes: Vec<u8>| -> Option<(Vec<u8>, Option<String>)> {
+    let extract_payload_bytes = |bytes: Vec<u8>| -> Result<Option<(Vec<u8>, Option<String>)>, &'static str> {
       if bytes.is_empty() {
-        return None;
+        return Ok(None);
       }
       if bytes.first().copied() == Some(b'{') {
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
@@ -1558,22 +1575,24 @@ impl MuseNoiseConn {
               .strip_prefix("data:")
               .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
               .unwrap_or(b64);
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
-              if !decoded.is_empty() && decoded.len() <= max_bytes {
+            match decode_studio_inline(pure_b64, max_bytes) {
+              Ok(decoded) => {
                 let detected = detect_mime_from_magic(&decoded)
                   .map(ToString::to_string)
                   .or(mime_opt);
-                return Some((decoded, detected));
+                return Ok(Some((decoded, detected)));
               }
+              Err("too_large") if !allow_thumbnail => return Err("too_large"),
+              Err(_) => return Ok(None),
             }
           }
         }
       }
       if bytes.len() <= max_bytes {
         let detected = detect_mime_from_magic(&bytes).map(ToString::to_string);
-        return Some((bytes, detected));
+        return Ok(Some((bytes, detected)));
       }
-      None
+      if allow_thumbnail { Ok(None) } else { Err("too_large") }
     };
 
     for cand_rel in &cand_paths {
@@ -1601,17 +1620,18 @@ impl MuseNoiseConn {
         )
         .await
       {
-        Ok((st, bytes)) if (200..300).contains(&st) => {
+        Ok((st, bytes)) if (200..300).contains(&st) && st != 206 => {
           let len = bytes.len();
-          if let Some(res) = extract_payload_bytes(bytes) {
-            eprintln!("[muse-media] fetched GET {} ({} bytes)", raw_endpoint, res.0.len());
-            return Some(res);
+          if let Some(res) = extract_payload_bytes(bytes)? {
+            eprintln!("[muse-media] fetched original ({} bytes)", res.0.len());
+            return Ok(res);
           }
-          eprintln!("[muse-media] GET {} returned {} empty/oversize ({} bytes)", raw_endpoint, st, len);
+          eprintln!("[muse-media] GET original HTTP {st} empty/oversize ({len} bytes)");
         }
-        Ok((st, _)) => eprintln!("[muse-media] GET {} HTTP {}", raw_endpoint, st),
-        Err(err) => {
-          eprintln!("[muse-media] GET {} err: {}", raw_endpoint, err);
+        Ok((st, _)) => eprintln!("[muse-media] GET original HTTP {st}"),
+        Err(err) if err == "too_large" => return Err("too_large"),
+        Err(_) => {
+          eprintln!("[muse-media] GET original transport error");
           transport_broken = true;
         }
       }
@@ -1632,15 +1652,16 @@ impl MuseNoiseConn {
           )
           .await
         {
-          Ok((st, bytes)) if (200..300).contains(&st) => {
-            if let Some(res) = extract_payload_bytes(bytes) {
-              eprintln!("[muse-media] fetched POST /fs/read {} ({} bytes)", candidate_path, res.0.len());
-              return Some(res);
+          Ok((st, bytes)) if (200..300).contains(&st) && st != 206 => {
+            if let Some(res) = extract_payload_bytes(bytes)? {
+              eprintln!("[muse-media] fetched POST /fs/read ({} bytes)", res.0.len());
+              return Ok(res);
             }
           }
-          Ok((st, _)) => eprintln!("[muse-media] POST /fs/read {} HTTP {}", candidate_path, st),
-          Err(err) => {
-            eprintln!("[muse-media] POST /fs/read {} err: {}", candidate_path, err);
+          Ok((st, _)) => eprintln!("[muse-media] POST /fs/read HTTP {st}"),
+          Err(err) if err == "too_large" => return Err("too_large"),
+          Err(_) => {
+            eprintln!("[muse-media] POST /fs/read transport error");
             transport_broken = true;
             break;
           }
@@ -1664,16 +1685,16 @@ impl MuseNoiseConn {
           .await
         {
           if (200..300).contains(&st) {
-            if let Some(res) = extract_payload_bytes(bytes) {
-              eprintln!("[muse-media] fetched GET {} ({} bytes)", thumb_endpoint, res.0.len());
-              return Some(res);
+            if let Some(res) = extract_payload_bytes(bytes)? {
+              eprintln!("[muse-media] fetched thumbnail ({} bytes)", res.0.len());
+              return Ok(res);
             }
           }
         }
       }
     }
 
-    None
+    Err("original_missing")
   }
 
   async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
@@ -1682,12 +1703,12 @@ impl MuseNoiseConn {
       .await
     {
       Ok((status, val)) if (200..300).contains(&status) => val,
-      Ok((status, val)) => {
-        eprintln!("[muse-approval] GET /approvals HTTP {}: {}", status, val);
+      Ok((status, _)) => {
+        eprintln!("[muse-approval] GET /approvals HTTP {status}");
         return Vec::new();
       }
-      Err(err) => {
-        eprintln!("[muse-approval] GET /approvals err: {}", err);
+      Err(_) => {
+        eprintln!("[muse-approval] GET /approvals transport error");
         return Vec::new();
       }
     };
@@ -2683,7 +2704,7 @@ fn percent_encode_path_segment(input: &str) -> String {
   out
 }
 
-fn detect_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn detect_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
   if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
     Some("image/png")
   } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -2902,7 +2923,7 @@ fn parse_maybe_json_value(v: &Value) -> Option<Value> {
   }
 }
 
-fn extract_variants_from_media_obj(v: &Value) -> (Option<String>, Option<String>, Option<String>) {
+fn extract_variants_from_media_obj(v: &Value, originals_only: bool) -> (Option<String>, Option<String>, Option<String>) {
   let Some(parsed) = parse_maybe_json_value(v) else {
     return (None, None, None);
   };
@@ -2910,7 +2931,7 @@ fn extract_variants_from_media_obj(v: &Value) -> (Option<String>, Option<String>
     return (None, None, None);
   };
   if let Some(inner_media) = obj.get("media") {
-    let inner = extract_variants_from_media_obj(inner_media);
+    let inner = extract_variants_from_media_obj(inner_media, originals_only);
     if inner.0.is_some() {
       return inner;
     }
@@ -2925,16 +2946,16 @@ fn extract_variants_from_media_obj(v: &Value) -> (Option<String>, Option<String>
   let path_hint = non_empty_json_str(obj.get("path"));
   let best_url = obj.get("variants").and_then(|var| {
     non_empty_json_str(var.get("original"))
-      .or_else(|| non_empty_json_str(var.get("thumbnail")))
+      .or_else(|| if originals_only { None } else { non_empty_json_str(var.get("thumbnail")) })
       .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
   });
   (best_url, mime, path_hint)
 }
 
-fn extract_variants_for_node(map: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>, Option<String>) {
+fn extract_variants_for_node(map: &serde_json::Map<String, Value>, originals_only: bool) -> (Option<String>, Option<String>, Option<String>) {
   if let Some(var) = map.get("variants") {
     if let Some(u) = non_empty_json_str(var.get("original"))
-      .or_else(|| non_empty_json_str(var.get("thumbnail")))
+      .or_else(|| if originals_only { None } else { non_empty_json_str(var.get("thumbnail")) })
       .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
     {
       return (Some(u), None, None);
@@ -2942,7 +2963,7 @@ fn extract_variants_for_node(map: &serde_json::Map<String, Value>) -> (Option<St
   }
   for k in ["media", "metadata"] {
     if let Some(child) = map.get(k) {
-      let res = extract_variants_from_media_obj(child);
+      let res = extract_variants_from_media_obj(child, originals_only);
       if res.0.is_some() {
         return res;
       }
@@ -3136,6 +3157,7 @@ fn collect_muse_bracket_media_tags(text: &str) -> Vec<MuseMediaCandidate> {
 
 fn collect_muse_media_recursive(
   node: &Value,
+  originals_only: bool,
   depth: usize,
   out: &mut Vec<MuseMediaCandidate>,
   seen: &mut HashMap<String, usize>,
@@ -3146,7 +3168,7 @@ fn collect_muse_media_recursive(
   match node {
     Value::Array(arr) => {
       for item in arr {
-        collect_muse_media_recursive(item, depth + 1, out, seen);
+        collect_muse_media_recursive(item, originals_only, depth + 1, out, seen);
       }
     }
     Value::Object(map) => {
@@ -3160,7 +3182,10 @@ fn collect_muse_media_recursive(
         .or_else(|| non_empty_json_str(map.get("kind")))
         .unwrap_or_default()
         .to_ascii_lowercase();
-      let (variant_url, variant_mime, variant_path) = extract_variants_for_node(map);
+      if originals_only && matches!(ptype.as_str(), "preview" | "thumbnail" | "text") {
+        return;
+      }
+      let (variant_url, variant_mime, variant_path) = extract_variants_for_node(map, originals_only);
       let mime = non_empty_json_str(
         map
           .get("mime_type")
@@ -3281,8 +3306,16 @@ fn collect_muse_media_recursive(
       )
       .or(variant_path);
 
+      let url_field = if originals_only {
+        variant_url.clone().or_else(|| url_field.filter(|u| {
+          u.starts_with("data:") || is_muse_daemon_ref_str(u)
+            || (u.starts_with("https://") && u.contains("media_grant="))
+        }))
+      } else {
+        url_field
+      };
       let mut handled_source = false;
-      if let Some(b64) = raw_b64 {
+      if let Some(b64) = raw_b64.filter(|_| !originals_only || variant_url.is_none()) {
         let data_url = if b64.starts_with("data:") {
           b64
         } else {
@@ -3293,7 +3326,7 @@ fn collect_muse_media_recursive(
           format!("data:{m};base64,{b64}")
         };
         let kind = classify_media_kind(&data_url, effective_mime.as_deref(), name.as_deref()).to_string();
-        let dedup_key = format!("b64:{}:{}", data_url.len(), &data_url.chars().take(64).collect::<String>());
+        let dedup_key = format!("b64:{:x}", Sha256::digest(data_url.as_bytes()));
         push_or_update_muse_candidate(
           out,
           seen,
@@ -3313,7 +3346,7 @@ fn collect_muse_media_recursive(
         if let Some(u) = url_field {
           if u.starts_with("data:") {
             let kind = classify_media_kind(&u, effective_mime.as_deref(), name.as_deref()).to_string();
-            let dedup_key = format!("data:{}:{}", u.len(), &u.chars().take(64).collect::<String>());
+            let dedup_key = format!("data:{:x}", Sha256::digest(u.as_bytes()));
             push_or_update_muse_candidate(
               out,
               seen,
@@ -3482,9 +3515,9 @@ fn collect_muse_media_recursive(
               None
             }
           }) {
-            collect_muse_media_recursive(&parsed_str, depth + 1, out, seen);
+            collect_muse_media_recursive(&parsed_str, originals_only, depth + 1, out, seen);
           } else {
-            collect_muse_media_recursive(child, depth + 1, out, seen);
+            collect_muse_media_recursive(child, originals_only, depth + 1, out, seen);
           }
         }
       }
@@ -3496,7 +3529,7 @@ fn collect_muse_media_recursive(
 fn collect_muse_media_candidates(root: &Value) -> Vec<MuseMediaCandidate> {
   let mut out = Vec::new();
   let mut seen = HashMap::new();
-  collect_muse_media_recursive(root, 0, &mut out, &mut seen);
+  collect_muse_media_recursive(root, false, 0, &mut out, &mut seen);
   out
 }
 
@@ -3712,7 +3745,7 @@ async fn resolve_muse_media_candidates(
         } else {
           25 * 1024 * 1024
         };
-        if let Some((bytes, detected_mime)) = conn
+        if let Ok((bytes, detected_mime)) = conn
           .fetch_daemon_file_bytes(&path, max_bytes, cand.kind == "image")
           .await
         {
@@ -4311,8 +4344,8 @@ async fn finalize_muse_reply_media(
     Ok((st, _)) => {
       eprintln!("[muse-media] /chat/history fallback HTTP {}", st);
     }
-    Err(err) => {
-      eprintln!("[muse-media] /chat/history fallback err: {}", err);
+    Err(_) => {
+      eprintln!("[muse-media] /chat/history fallback transport error");
     }
   }
   state.reply_text = strip_muse_sandbox_markdown_placeholders(&state.reply_text);
@@ -7034,6 +7067,18 @@ fn default_studio_approval_picker(approval: &DirectApprovalRequest) -> Option<St
     .map(|o| o.decision.clone())
 }
 
+pub(crate) fn decode_studio_inline(b64: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+  let b64 = b64.trim();
+  if b64.len() > max_bytes.div_ceil(3) * 4 {
+    return Err("too_large");
+  }
+  let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "original_missing")?;
+  if bytes.len() > max_bytes {
+    return Err("too_large");
+  }
+  (!bytes.is_empty()).then_some(bytes).ok_or("original_missing")
+}
+
 async fn resolve_studio_single_candidate(
   conn: &mut MuseNoiseConn,
   proxy_url: Option<&url::Url>,
@@ -7052,8 +7097,8 @@ async fn resolve_studio_single_candidate(
           .map(str::trim)
           .filter(|s| !s.is_empty())
           .map(ToString::to_string);
-        match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-          Ok(bytes) if !bytes.is_empty() && bytes.len() <= max_bytes => MuseStudioMediaItem {
+        match decode_studio_inline(b64, max_bytes) {
+          Ok(bytes) => MuseStudioMediaItem {
             kind: cand.kind.clone(),
             name: cand.name.clone(),
             mime_type: mime.or_else(|| cand.mime_type.clone()),
@@ -7062,14 +7107,14 @@ async fn resolve_studio_single_candidate(
             bytes: Some(bytes),
             download_error: None,
           },
-          Ok(_) => MuseStudioMediaItem {
+          Err("too_large") => MuseStudioMediaItem {
             kind: cand.kind.clone(),
             name: cand.name.clone(),
             mime_type: mime.or_else(|| cand.mime_type.clone()),
             remote_path: None,
             remote_url: None,
             bytes: None,
-            download_error: Some("内联媒体体积超限或为空".to_string()),
+            download_error: Some("too_large".to_string()),
           },
           Err(e) => MuseStudioMediaItem {
             kind: cand.kind.clone(),
@@ -7097,7 +7142,7 @@ async fn resolve_studio_single_candidate(
       let mut fetched = conn
         .fetch_daemon_file_bytes(path, max_bytes, allow_thumbnail_fallback && cand.kind == "image")
         .await;
-      if fetched.is_none() {
+      if fetched == Err("original_missing") {
         if let Ok(client) = build_protocol_http_client(proxy_url, 30) {
           if let ProtocolOutcome::Ok(mut fresh_conn) =
             connect_muse_noise(&client, proxy_url, cookie_header).await
@@ -7113,7 +7158,7 @@ async fn resolve_studio_single_candidate(
           }
         }
       }
-      if let Some((bytes, detected_mime)) = fetched {
+      if let Ok((bytes, detected_mime)) = fetched {
         let mime = cand
           .mime_type
           .clone()
@@ -7141,9 +7186,8 @@ async fn resolve_studio_single_candidate(
           .as_deref()
           .or_else(|| infer_mime_from_ext(path))
           .unwrap_or("application/octet-stream");
-        if let Some((bytes, mime)) =
-          fetch_muse_http_bytes(proxy_url, cookie_header, fallback_url, fallback_mime, max_bytes).await
-        {
+        let result = fetch_muse_http_bytes(proxy_url, cookie_header, fallback_url, fallback_mime, max_bytes).await;
+        if let Ok((bytes, mime)) = result {
           MuseStudioMediaItem {
             kind: cand.kind.clone(),
             name: cand.name.clone(),
@@ -7161,7 +7205,11 @@ async fn resolve_studio_single_candidate(
             remote_path: Some(path.clone()),
             remote_url: Some(fallback_url.clone()),
             bytes: None,
-            download_error: Some(format!("拉取 Muse 远端原件失败: {path}")),
+            download_error: Some(if result == Err("too_large") {
+              "too_large".to_string()
+            } else {
+              "拉取 Muse 远端原件失败".to_string()
+            }),
           }
         }
       } else {
@@ -7172,7 +7220,11 @@ async fn resolve_studio_single_candidate(
           remote_path: Some(path.clone()),
           remote_url: None,
           bytes: None,
-          download_error: Some(format!("读取 Muse Daemon 原件失败: {path}")),
+          download_error: Some(if fetched == Err("too_large") {
+            "too_large".to_string()
+          } else {
+            "读取 Muse Daemon 原件失败".to_string()
+          }),
         }
       }
     }
@@ -7182,9 +7234,8 @@ async fn resolve_studio_single_candidate(
         .as_deref()
         .or_else(|| infer_mime_from_ext(url))
         .unwrap_or("application/octet-stream");
-      if let Some((bytes, mime)) =
-        fetch_muse_http_bytes(proxy_url, cookie_header, url, fallback_mime, max_bytes).await
-      {
+      let result = fetch_muse_http_bytes(proxy_url, cookie_header, url, fallback_mime, max_bytes).await;
+      if let Ok((bytes, mime)) = result {
         MuseStudioMediaItem {
           kind: cand.kind.clone(),
           name: cand.name.clone(),
@@ -7202,7 +7253,11 @@ async fn resolve_studio_single_candidate(
           remote_path: None,
           remote_url: Some(url.clone()),
           bytes: None,
-          download_error: Some(format!("下载 HTTP 原件失败: {url}")),
+          download_error: Some(if result == Err("too_large") {
+            "too_large".to_string()
+          } else {
+            "下载 HTTP 原件失败".to_string()
+          }),
         }
       }
     }
@@ -7215,13 +7270,13 @@ async fn fetch_muse_http_bytes(
   url: &str,
   fallback_mime: &str,
   max_bytes: usize,
-) -> Option<(Vec<u8>, String)> {
+) -> Result<(Vec<u8>, String), &'static str> {
   let provider_id = crate::providers::ProviderId::muse();
   let try_once = |use_cookie: bool| {
     let pid = provider_id.clone();
     let ck = if use_cookie { cookie_header } else { "" };
     async move {
-      crate::protocol_client::fetch_media_bytes_with_limit(
+      crate::protocol_client::fetch_original_bytes(
         proxy_url,
         &pid,
         ck,
@@ -7234,8 +7289,9 @@ async fn fetch_muse_http_bytes(
     }
   };
   if url.contains("media_grant=") {
-    if let Some(res) = try_once(false).await {
-      return Some(res);
+    let result = try_once(false).await;
+    if result != Err("original_missing") {
+      return result;
     }
     if cookie_header.trim().is_empty()
       || !crate::protocol_client::is_provider_first_party_media_url(&provider_id, url)
@@ -7244,8 +7300,9 @@ async fn fetch_muse_http_bytes(
       return try_once(false).await;
     }
   }
-  if let Some(res) = try_once(true).await {
-    return Some(res);
+  let result = try_once(true).await;
+  if result != Err("original_missing") {
+    return result;
   }
   tokio::time::sleep(Duration::from_millis(600)).await;
   try_once(true).await
@@ -7343,6 +7400,25 @@ pub(crate) async fn send_studio_muse_request<F, Fut>(
   params: MuseStudioSendParams,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   on_before_send: F,
+) -> MuseStudioOutcome
+where
+  F: FnOnce(String, String) -> Fut,
+  Fut: std::future::Future<Output = Result<(), String>>,
+{
+  send_studio_inner(params, progress_tx, on_before_send, false).await
+}
+
+#[cfg(desktop)]
+pub(crate) async fn submit_media_turn(params: MuseStudioSendParams) -> MuseStudioOutcome {
+  // Only matching history can establish ownership of the original, including after a stream timeout.
+  send_studio_inner(params, None, |_, _| async { Ok(()) }, true).await
+}
+
+async fn send_studio_inner<F, Fut>(
+  params: MuseStudioSendParams,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  on_before_send: F,
+  defer_download: bool,
 ) -> MuseStudioOutcome
 where
   F: FnOnce(String, String) -> Fut,
@@ -7461,7 +7537,11 @@ where
 
   match outcome {
     ProtocolOutcome::Ok(reply) => {
-      let filtered_cands = filter_out_muse_uploaded_candidates(cands, &uploaded_paths);
+      let filtered_cands = if defer_download {
+        Vec::new()
+      } else {
+        filter_out_muse_uploaded_candidates(cands, &uploaded_paths)
+      };
       let media = collect_studio_media_items(
         &mut conn,
         params.proxy_url.as_ref(),
@@ -7662,6 +7742,58 @@ pub(crate) async fn sync_studio_muse_request_result(
   allow_thumbnail_fallback: bool,
   max_media_bytes: usize,
 ) -> MuseStudioOutcome {
+  sync_studio_inner(
+    proxy_url, cookie_header, session_id, request_node_id, allow_thumbnail_fallback, max_media_bytes, None,
+  ).await
+}
+
+fn media_turn_originals(history: &Value, node: &str, kind: &str) -> Vec<MuseMediaCandidate> {
+  let Some((user, entries)) = muse_history_turn_window(history, node) else {
+    return Vec::new();
+  };
+  let mut candidates = Vec::new();
+  let mut seen = HashMap::new();
+  for entry in entries {
+    if muse_origin(entry).is_some_and(|id| id != node)
+      || muse_field(entry, "reply_to_message_id").is_some_and(|parent| {
+        parent != node && muse_field(user, "message_id") != Some(parent) && muse_field(user, "id") != Some(parent)
+      })
+    {
+      continue;
+    }
+    collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
+  }
+  let mut originals = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
+  originals.retain_mut(|item| {
+    item.fallback_http_url = item.fallback_http_url.take().filter(|u| u.starts_with("https://"));
+    muse_candidate_matches_expected_kind(item, kind) && match &item.source {
+      MuseMediaSource::HttpUrl(url) => url.starts_with("https://"),
+      MuseMediaSource::DaemonPath(path) => path.starts_with("workspace/"),
+      MuseMediaSource::DataUrl(_) => true,
+    }
+  });
+  originals.truncate(10);
+  originals
+}
+
+#[cfg(desktop)]
+pub(crate) async fn read_media_turn(
+  proxy_url: Option<&url::Url>, cookie_header: &str, session: &str, node: &str, kind: &str,
+) -> MuseStudioOutcome {
+  sync_studio_inner(
+    proxy_url, cookie_header, session, node, false, MUSE_MAX_LOCAL_STREAM_BYTES as usize, Some(kind),
+  ).await
+}
+
+async fn sync_studio_inner(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: &str,
+  request_node_id: &str,
+  allow_thumbnail_fallback: bool,
+  max_media_bytes: usize,
+  original_kind: Option<&str>,
+) -> MuseStudioOutcome {
   if cookie_header.trim().is_empty() {
     return MuseStudioOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
@@ -7717,9 +7849,13 @@ pub(crate) async fn sync_studio_muse_request_result(
     }
     Ok((st, val)) if (200..300).contains(&st) => {
       let has_user_entry = muse_history_turn_window(&val, clean_nid).is_some();
-      let (mut text, cands) = collect_studio_history_candidates_and_text(&val, clean_nid);
+      let (mut text, cands) = if let Some(kind) = original_kind {
+        (String::new(), media_turn_originals(&val, clean_nid, kind))
+      } else {
+        collect_studio_history_candidates_and_text(&val, clean_nid)
+      };
       let mut filtered_cands = filter_out_muse_uploaded_candidates(cands, &HashSet::new());
-      if text.trim().is_empty() && filtered_cands.is_empty() && !has_user_entry {
+      if original_kind.is_none() && text.trim().is_empty() && filtered_cands.is_empty() && !has_user_entry {
         let (fallback_text, fallback_cands) =
           collect_studio_latest_turn_candidates_and_text(&val);
         text = fallback_text;
@@ -7789,7 +7925,7 @@ pub(crate) async fn download_studio_muse_media(
         if let ProtocolOutcome::Ok(mut conn) =
           connect_muse_noise(&client, proxy_url, cookie_header).await
         {
-          if let Some((bytes, detected_mime)) = conn.fetch_daemon_file_bytes(rp, max_bytes, false).await {
+          if let Ok((bytes, detected_mime)) = conn.fetch_daemon_file_bytes(rp, max_bytes, false).await {
             let mime = fallback_mime
               .map(ToString::to_string)
               .or(detected_mime)
@@ -7802,7 +7938,7 @@ pub(crate) async fn download_studio_muse_media(
     }
   }
   if let Some(ru) = remote_url.map(str::trim).filter(|s| !s.is_empty()) {
-    if let Some((bytes, mime)) =
+    if let Ok((bytes, mime)) =
       fetch_muse_http_bytes(proxy_url, cookie_header, ru, fallback, max_bytes).await
     {
       return Ok((bytes, mime));
@@ -8371,6 +8507,44 @@ mod tests {
       plain[0].source,
       MuseMediaSource::DaemonPath(ref p) if p == "workspace/renders/final.mp4"
     ));
+  }
+
+  #[test]
+  fn media_turn_inline_original_is_distinct_from_preview_and_upload() {
+    let history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","attachments":[
+        {"type":"thumbnail","mime_type":"video/mp4","data":"YQ=="},
+        {"type":"video","path":"workspace/user/files/upload.mp4"},
+        {"type":"video","mime_type":"video/mp4","data":"YWJjZA=="}
+      ]}
+    ]});
+    let media = media_turn_originals(&history, "target", "video");
+    assert_eq!(media.len(), 1);
+    let MuseMediaSource::DataUrl(data) = &media[0].source else { panic!("expected inline file") };
+    let payload = data.strip_prefix("data:video/mp4;base64,").unwrap();
+    assert_eq!(decode_studio_inline(payload, 4).unwrap(), b"abcd");
+    assert_eq!(decode_studio_inline(payload, 3), Err("too_large"));
+    assert_eq!(decode_studio_inline("YQ==", 0), Err("too_large"));
+    assert_eq!(decode_studio_inline("?", 4), Err("original_missing"));
+  }
+
+  #[test]
+  fn media_turn_accepts_delayed_originals_only_from_matching_node() {
+    let history = serde_json::json!({"messages": [
+      {"role":"user","node_id":"a","message_id":"user-a"},
+      {"role":"assistant","media":{"variants":{"thumbnail":"https://cdn.example.org/preview.png"}}},
+      {"role":"assistant","metadata":{"root_message_execution_id":"later"},
+        "attachments":[{"type":"video","video_path":"workspace/out.mp4"}]},
+      {"role":"assistant","reply_to_message_id":"other","video_path":"workspace/wrong.mp4"},
+      {"role":"user","node_id":"b"},
+      {"role":"assistant","video_path":"workspace/private.mp4"}
+    ]});
+    assert!(media_turn_originals(&history, "missing", "video").is_empty());
+    assert!(media_turn_originals(&history, "a", "image").is_empty());
+    let media = media_turn_originals(&history, "a", "video");
+    assert_eq!(media.len(), 1);
+    assert!(matches!(&media[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/out.mp4"));
   }
 
   #[test]

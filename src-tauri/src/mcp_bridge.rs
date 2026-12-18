@@ -1,3 +1,5 @@
+mod media;
+
 use crate::browser_bridge::{constant_time_eq, generate_bridge_token};
 use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
 use crate::session_manager::SessionManager;
@@ -848,6 +850,7 @@ impl LocalMcpServerRuntime {
   pub async fn sync_with_config(
     self: &Arc<Self>,
     mgr: Arc<SessionManager>,
+    app: tauri::AppHandle,
     mut next_cfg: LocalMcpServerConfig,
   ) {
     let _guard = self.lifecycle_lock.lock().await;
@@ -895,10 +898,14 @@ impl LocalMcpServerRuntime {
           accepted = listener.accept() => {
             match accepted {
               Ok((stream, _)) => {
-                let mgr_conn = Arc::clone(&mgr);
+                let context = crate::session_manager::media::Media {
+                  manager: Arc::clone(&mgr), app: Some(app.clone()),
+                };
                 let tok = expected_token.clone();
                 tauri::async_runtime::spawn(async move {
-                  let _ = handle_local_mcp_http(stream, mgr_conn, &tok).await;
+                  if handle_local_mcp_http(stream, context, &tok).await.is_err() {
+                    crate::observability::log_event("WARN", "mcp", "event=connection_failed");
+                  }
                 });
               }
               Err(err) => {
@@ -924,7 +931,7 @@ async fn write_http_response(
 ) -> Result<(), std::io::Error> {
   let bytes = body.as_bytes();
   let header = format!(
-    "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: private, no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
     bytes.len()
   );
   stream.write_all(header.as_bytes()).await?;
@@ -958,7 +965,13 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
   let mut headers = HashMap::new();
   for line in lines {
     if let Some((k, v)) = line.split_once(':') {
-      headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+      let key = k.trim().to_ascii_lowercase();
+      if matches!(key.as_str(), "authorization" | "x-api-key" | "content-length" | "transfer-encoding" | "range" | "origin")
+        && headers.contains_key(&key)
+      {
+        return Err("ambiguous_http_headers".into());
+      }
+      headers.insert(key, v.trim().to_string());
     }
   }
   let is_chunked = headers
@@ -969,6 +982,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
     })
     .unwrap_or(false);
 
+  if is_chunked && headers.contains_key("content-length") {
+    return Err("ambiguous_http_headers".into());
+  }
   if is_chunked {
     let mut raw = buf[header_end + 4..].to_vec();
     let mut decoded = Vec::new();
@@ -1029,7 +1045,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
       .map_err(|_| "读取 HTTP 请求体超时".to_string())?
       .map_err(|e| e.to_string())?;
     if n == 0 {
-      break;
+      return Err("incomplete_request".into());
     }
     body.extend_from_slice(&tmp[..n]);
   }
@@ -1037,9 +1053,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
   Ok((req_line, headers, body))
 }
 
-async fn handle_local_mcp_http(
+pub(crate) async fn handle_local_mcp_http(
   mut stream: TcpStream,
-  mgr: Arc<SessionManager>,
+  context: crate::session_manager::media::Media,
   expected_token: &str,
 ) -> Result<(), String> {
   let (req_line, headers, body) = read_http_request(&mut stream).await?;
@@ -1049,9 +1065,31 @@ async fn handle_local_mcp_http(
     .or_else(|| auth_header.strip_prefix("bearer "))
     .map(str::trim)
     .unwrap_or("");
+  let mut parts = req_line.split_ascii_whitespace();
+  let method = parts.next().unwrap_or_default();
+  let path = parts.next().unwrap_or_default();
+  if path == "/media/mcp" || path.starts_with("/v1/") {
+    let token = match (headers.get("x-api-key"), headers.contains_key("authorization")) {
+      (Some(value), false) => value.as_str(),
+      (None, true) => presented_token,
+      _ => "",
+    };
+    let access = context.authorize(token, expected_token).await;
+    let Some(access) = access.filter(|_| !headers.contains_key("origin")) else {
+      return write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#)
+        .await.map_err(|e| e.to_string());
+    };
+    return media::handle(&mut stream, &context, &access, method, path, &headers, &body)
+      .await.map_err(|e| e.to_string());
+  }
+  let mgr = context.manager;
   if expected_token.is_empty() || !constant_time_eq(presented_token, expected_token) {
     let _ = write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#).await;
     return Ok(());
+  }
+  if path != "/mcp" && !(method == "GET" && path == "/") {
+    return write_http_response(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#)
+      .await.map_err(|e| e.to_string());
   }
   if req_line.starts_with("GET ") {
     let _ = write_http_response(

@@ -72,6 +72,8 @@ pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
 mod group_execution;
 mod media_cache;
+#[cfg(desktop)]
+pub(crate) mod media;
 mod notes_desktop_tools;
 mod webview_lifecycle;
 
@@ -2807,7 +2809,7 @@ impl SessionManager {
         if local_mcp_cfg.enabled {
           self
             .local_mcp
-            .sync_with_config(Arc::clone(self), local_mcp_cfg)
+            .sync_with_config(Arc::clone(self), app.clone(), local_mcp_cfg)
             .await;
         }
       }

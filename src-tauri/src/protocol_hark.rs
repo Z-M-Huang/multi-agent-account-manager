@@ -969,11 +969,21 @@ async fn presign_hark_image_keys(
     Ok(resp) => {
       eprintln!("[hark-media] POST /images/presign HTTP {}", resp.status().as_u16());
     }
-    Err(err) => {
-      eprintln!("[hark-media] POST /images/presign err: {}", err);
+    Err(_) => {
+      eprintln!("[hark-media] POST /images/presign transport error");
     }
   }
   out
+}
+
+fn hark_direct_media_url(item: &Value, originals_only: bool) -> Option<&str> {
+  let url = hark_str_field(item, &["downloadUrl", "url"])?;
+  if originals_only && (hark_str_field(item, &["previewUrl", "preview_url"]) == Some(url)
+    || hark_str_field(item, &["thumbnailUrl", "thumbnail_url"]) == Some(url))
+  {
+    return None;
+  }
+  Some(url)
 }
 
 async fn resolve_hark_media_items(
@@ -981,13 +991,14 @@ async fn resolve_hark_media_items(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   items: &[Value],
+  originals_only: bool,
 ) -> Vec<GroupMediaAttachment> {
   if items.is_empty() {
     return Vec::new();
   }
   let mut presign_keys = Vec::new();
   for item in items {
-    let has_direct = hark_str_field(item, &["downloadUrl", "url"]).is_some();
+    let has_direct = hark_direct_media_url(item, originals_only).is_some();
     if !has_direct {
       if let Some(k) = hark_str_field(item, &["s3Key", "s3_key"]) {
         presign_keys.push(k.to_string());
@@ -1003,9 +1014,12 @@ async fn resolve_hark_media_items(
       break;
     }
     let s3_key = hark_str_field(item, &["s3Key", "s3_key"]);
-    let raw_url = hark_str_field(item, &["downloadUrl", "url"])
+    let raw_url = hark_direct_media_url(item, originals_only)
       .or_else(|| s3_key.and_then(|k| presigned.get(k).map(String::as_str)))
       .or_else(|| {
+        if originals_only {
+          return None;
+        }
         hark_str_field(item, &["previewUrl", "preview_url"]).filter(|u| {
           u.starts_with("https://") || u.starts_with("http://") || u.starts_with("data:")
         })
@@ -1044,6 +1058,9 @@ async fn resolve_hark_media_items(
       mime.as_deref(),
       name.as_deref().or(s3_key).unwrap_or(&full_url),
     );
+    if originals_only && kind == "file" {
+      kind = crate::protocol_client::classify_media_kind(&full_url, mime.as_deref(), name.as_deref());
+    }
     if kind == "file" && s3_key.is_some() {
       let has_non_image_mime = mime
         .as_deref()
@@ -1064,7 +1081,7 @@ async fn resolve_hark_media_items(
       }
     }
 
-    let resolved_url = if kind == "image" && !full_url.starts_with("data:") {
+    let resolved_url = if !originals_only && kind == "image" && !full_url.starts_with("data:") {
       fetch_media_as_data_url(
         proxy_url,
         &crate::providers::ProviderId::hark(),
@@ -1364,6 +1381,7 @@ async fn poll_hark_reply(
   pre_texts: Option<HashMap<String, String>>,
   expected_response_id: Option<&str>,
   pre_poll_ok: bool,
+  originals_only: bool,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   let mut last_emitted = String::new();
@@ -1395,6 +1413,10 @@ async fn poll_hark_reply(
       }
     }
 
+    if originals_only {
+      // An unrelated assistant reply may arrive while this conversation is being polled.
+      messages.retain(|id, _| Some(id.as_str()) == expected_response_id);
+    }
     let allow_unchanged = started_at.elapsed() >= Duration::from_secs(15);
     let guard = pre_texts
       .as_ref()
@@ -1433,7 +1455,9 @@ async fn poll_hark_reply(
             && started_at.elapsed() < Duration::from_secs(15);
           let required_polls: u8 = if is_very_short_early { 7 } else { 3 };
           if settled_polls >= required_polls {
-            let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
+            let media = resolve_hark_media_items(
+              client, proxy_url, cookie_header, &media_items, originals_only,
+            ).await;
             return ProtocolOutcome::Ok(ProtocolReply {
               text,
               media,
@@ -1463,6 +1487,32 @@ pub async fn send_and_poll_reply(
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_poll_inner(
+    proxy_url, cookie_header, timezone, prompt, attachments, bound_thread_url, progress_tx, checkpoint, false,
+  ).await
+}
+
+#[cfg(desktop)]
+pub(crate) async fn send_media_request(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_poll_inner(proxy_url, cookie_header, timezone, prompt, &[], None, None, None, true).await
+}
+
+async fn send_and_poll_inner(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+  originals_only: bool,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
@@ -1684,6 +1734,7 @@ pub async fn send_and_poll_reply(
     None,
     Some(response_message_id.as_str()),
     pre_poll_ok,
+    originals_only,
     progress_tx,
   )
   .await
@@ -1881,6 +1932,7 @@ pub async fn resolve_approval_and_resume(
     Some(pre_texts),
     None,
     true,
+    false,
     progress_tx,
   )
   .await
@@ -2413,6 +2465,21 @@ pub async fn redeem_hark_desktop_code(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn media_request_rejects_preview_only_attachments() {
+    let client = crate::platform::new_reqwest_client_builder().no_proxy().build().unwrap();
+    let items = [
+      serde_json::json!({"previewUrl":"data:image/png;base64,YQ=="}),
+      serde_json::json!({"downloadUrl":"data:image/png;base64,Yg==","previewUrl":"data:image/png;base64,Yw=="}),
+      serde_json::json!({"url":"data:image/png;base64,ZA==","thumbnailUrl":"data:image/png;base64,ZA=="}),
+    ];
+    let outputs = resolve_hark_media_items(&client, None, "", &items, true).await;
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].kind, "image");
+    assert_eq!(outputs[0].url, "data:image/png;base64,Yg==");
+    assert_eq!(resolve_hark_media_items(&client, None, "", &items, false).await.len(), 3);
+  }
 
   #[test]
   fn apply_hark_snapshot_and_patch_extracts_text_and_artifacts() {
