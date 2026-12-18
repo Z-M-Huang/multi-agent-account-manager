@@ -185,7 +185,7 @@ impl SessionManager {
         Some(crate::sync_bundle::SyncAppConfigBundle {
           computer_use: Some(s.computer_use.clone()),
           mcp_servers: s.mcp_servers.clone(),
-          local_mcp: Some(s.local_mcp.clone()),
+          local_mcp: Some(s.local_mcp.for_sync()),
           local_gateway: Some(s.local_gateway.clone()),
           im_channels: s.im_channels.clone(),
           browser_bridge: Some(s.browser_bridge.clone()),
@@ -1165,7 +1165,7 @@ impl SessionManager {
             if lmcp.port < 1024 {
               lmcp.port = crate::storage::default_local_mcp_port();
             }
-            locked.store.settings.local_mcp = lmcp;
+            locked.store.settings.local_mcp.apply_synced(lmcp);
             restored_app_config = true;
           }
           if let Some(mut gw) = app_cfg.local_gateway {

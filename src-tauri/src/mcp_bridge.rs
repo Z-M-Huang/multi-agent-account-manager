@@ -10,6 +10,7 @@ use crate::storage::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -826,14 +827,17 @@ impl LocalMcpServerRuntime {
   pub fn status(&self) -> LocalMcpStatus {
     let cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
     let port = if cfg.port >= 1024 { cfg.port } else { default_local_mcp_port() };
+    let desktop = cfg.bind_ip == Ipv4Addr::LOCALHOST;
+    let path = if desktop { "/mcp" } else { "/media/mcp" };
     let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
     LocalMcpStatus {
       supported: true,
       enabled: cfg.enabled,
       running: self.running.load(Ordering::SeqCst),
+      bind_ip: cfg.bind_ip,
       port,
-      token: cfg.token,
-      endpoint: format!("http://127.0.0.1:{port}/mcp"),
+      token: if desktop { cfg.token } else { String::new() },
+      endpoint: format!("http://{}:{port}{path}", cfg.bind_ip),
       last_error,
     }
   }
@@ -851,6 +855,14 @@ impl LocalMcpServerRuntime {
     self: &Arc<Self>,
     mgr: Arc<SessionManager>,
     app: tauri::AppHandle,
+    next_cfg: LocalMcpServerConfig,
+  ) {
+    self.sync_listener(crate::session_manager::media::Media { manager: mgr, app: Some(app) }, next_cfg).await;
+  }
+
+  pub(crate) async fn sync_listener(
+    self: &Arc<Self>,
+    context: crate::session_manager::media::Media,
     mut next_cfg: LocalMcpServerConfig,
   ) {
     let _guard = self.lifecycle_lock.lock().await;
@@ -873,8 +885,16 @@ impl LocalMcpServerRuntime {
     if !next_cfg.enabled {
       return;
     }
-    let bind_addr = format!("127.0.0.1:{}", next_cfg.port);
-    let listener = match TcpListener::bind(&bind_addr).await {
+    let bind_addr = match next_cfg.bind_address() {
+      Ok(addr) => addr,
+      Err(err) => {
+        if let Ok(mut err_g) = self.last_error.lock() {
+          *err_g = Some(err);
+        }
+        return;
+      }
+    };
+    let listener = match TcpListener::bind(bind_addr).await {
       Ok(l) => l,
       Err(err) => {
         if let Ok(mut err_g) = self.last_error.lock() {
@@ -898,9 +918,7 @@ impl LocalMcpServerRuntime {
           accepted = listener.accept() => {
             match accepted {
               Ok((stream, _)) => {
-                let context = crate::session_manager::media::Media {
-                  manager: Arc::clone(&mgr), app: Some(app.clone()),
-                };
+                let context = context.clone();
                 let tok = expected_token.clone();
                 tauri::async_runtime::spawn(async move {
                   if handle_local_mcp_http(stream, context, &tok).await.is_err() {
@@ -1080,6 +1098,13 @@ pub(crate) async fn handle_local_mcp_http(
         .await.map_err(|e| e.to_string());
     };
     return media::handle(&mut stream, &context, &access, method, path, &headers, &body)
+      .await.map_err(|e| e.to_string());
+  }
+  // Desktop control requires the original loopback socket, regardless of credentials or forwarded headers.
+  if stream.local_addr().map_err(|e| e.to_string())?.ip() != Ipv4Addr::LOCALHOST
+    || !stream.peer_addr().map_err(|e| e.to_string())?.ip().is_loopback()
+  {
+    return write_http_response(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#)
       .await.map_err(|e| e.to_string());
   }
   let mgr = context.manager;

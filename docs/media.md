@@ -1,6 +1,15 @@
 # Generated media
 
-Enable the existing local MCP listener and API Gateway. The media routes use the local MCP port and stay on loopback. Remote access requires an authenticated, encrypted entry point that can reach this loopback listener. Allow only `/media/mcp` and, if needed, the request and file routes below. Keep desktop control at `/mcp` local. The gateway's LAN setting does not change the MCP bind address.
+Enable the API Gateway and configure an eligible model alias. In **Built-in Brain → MCP Extensions → Local MCP Server**, enable the server, set **Listen IP** and **Port**, then click **Save Local Server**. Check that the status shows **Running**. The default is `127.0.0.1:19732`.
+
+| Listen IP | Available on the selected port |
+|---|---|
+| `127.0.0.1` | Desktop control at `/mcp`, media at `/media/mcp` and the HTTP routes below |
+| Another loopback address or a private IPv4 address assigned to this computer | Only `/media/mcp` and the HTTP media routes below |
+
+Saving moves the single listener off its previous address. The IP stays on this device and is independent of the gateway's LAN setting. Enter just the address. Wildcards, public addresses, hostnames and URLs are rejected.
+
+**HTTP is unencrypted.** Use a LAN address only over an encrypted connection that protects the gateway key and file contents all the way to Diehao. Otherwise keep the loopback default. If using an authenticated entry point, forward only `/media/mcp` and the HTTP media routes you need.
 
 The media routes check the enabled gateway's current Bearer or X-API-Key credential on every request. The desktop token cannot authorize media. One gateway key represents **one shared principal**. Anyone authorized under that principal can read its registered jobs for eligible accounts. Do not share it between untrusted clients. An intermediary must authenticate its own clients and separately authenticate to Diehao. An HTTP client must configure its own trusted API origin and credential. Never forward another service's token.
 

@@ -199,10 +199,11 @@ For Muse/Meta or services where embedded OAuth is blocked, click **+ Add → Imp
 
 ### 11. Bidirectional MCP Bridge (Local MCP Server & External MCP Tools)
 
-Manage both directions under Desktop **Brain → MCP Tools**:
+Manage both directions under **Built-in Brain → MCP Extensions** on desktop.
 
 1. **Local MCP Server (For Claude Code / Codex)**:
    - Enable the `127.0.0.1` HTTP JSON-RPC 2.0 MCP endpoint (`/mcp`, protocol `2024-11-05`) with custom port and Bearer Token authentication, and click **Copy Claude / Codex Config** to expose Diehao's desktop tools to external coding agents under your Computer Use approval rules.
+   - Change **Listen IP** to a private IPv4 address assigned to this computer and click **Save Local Server** to move the listener. Only the [media routes](docs/media.md) are available there. They require the API Gateway key. HTTP is unencrypted, so use a LAN address only over an encrypted connection.
 2. **External MCP Clients (For Built-in Brain)**:
    - Connect **Stdio** or **HTTP (JSON / SSE + optional Bearer Token)** MCP servers (presets for **Playwright Browser**, **Desktop Filesystem**, and **HTTP MCP**), test & discover tools in one click, and let the Built-in Brain invoke them automatically.
 

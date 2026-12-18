@@ -296,10 +296,11 @@
 
 ### 11. 双向 MCP 桥接（Local MCP Server & 外部 MCP 扩展）
 
-在桌面端 **内置大脑 → MCP 工具** 标签页统一管理：
+在桌面端 **内置大脑 → MCP 扩展** 标签页统一管理。
 
 1. **本地 MCP Server（对外开放给 Claude Code / Codex）**：
-   - 勾选 **「开启本地 HTTP MCP 服务」**（仅监听 `127.0.0.1`，协议为 MCP JSON-RPC 2.0 `2024-11-05`，支持自定义端口与 Bearer Token 鉴权及密钥重置），点击 **「复制 Claude / Codex 配置」** 即可接入外部编码代理调用叠号桌面控制工具。
+   - 勾选 **「开启本地 HTTP MCP 服务」**，保留默认监听 IP `127.0.0.1`，点击 **「保存本地服务」** 和 **「复制 Claude / Codex 配置」** 即可接入桌面控制工具（`/mcp`，MCP JSON-RPC 2.0 `2024-11-05`，支持自定义端口、Bearer Token 鉴权及密钥重置）。
+   - 将 **「监听 IP」** 改为本机的私有 IPv4 地址并保存后，原监听地址停止服务，新地址仅提供需要 API 网关密钥的[媒体接口](docs/media.md)。HTTP 未加密，请仅在加密链路上使用局域网地址。
    - 工具调用严格遵循桌面控制开关与安全审批策略（如「每次询问」模式仅允许只读工具，高危 Shell/写文件需开启完全自动模式）。
 2. **外部 MCP Client（对内接入供内置大脑调用）**：
    - 支持 **Stdio**（本地命令行进程，如 `npx @playwright/mcp@latest`）与 **HTTP（支持 JSON / SSE 与可选 Bearer Token）** 两种接入方式，内置 **Playwright 浏览器 / 桌面文件 / HTTP MCP** 快捷预设。

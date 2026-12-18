@@ -108,6 +108,86 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn saved_mcp_address_survives_restart_without_enabling_the_listener() {
+  let root = TempDir::new().unwrap();
+  {
+    let manager = SessionManager::new(root.path().into());
+    let mut locked = manager.inner.lock().await;
+    locked.store.settings.local_mcp.bind_ip = "10.1.2.3".parse().unwrap();
+    locked.persist_metadata().unwrap();
+  }
+  let reopened = SessionManager::new(root.path().into());
+  let status = reopened.get_local_mcp_status();
+  assert!(!status.enabled && !status.running);
+  assert!(status.token.is_empty());
+  assert_eq!(status.endpoint, "http://10.1.2.3:19732/media/mcp");
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
+  use crate::mcp_bridge::LocalMcpServerRuntime;
+  use crate::storage::LocalMcpServerConfig;
+  use tokio::net::{TcpListener, TcpStream};
+
+  let f = Fixture::start().await;
+  let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = busy.local_addr().unwrap().port();
+  let mut cfg = LocalMcpServerConfig { enabled: true, port, token: f.desktop.clone(), ..Default::default() };
+  let server = LocalMcpServerRuntime::new(cfg.clone());
+  server.sync_listener(f.media.clone(), cfg.clone()).await;
+  assert!(!server.status().running);
+  assert!(server.status().last_error.is_some());
+  drop(busy);
+  server.sync_listener(f.media.clone(), cfg.clone()).await;
+  let local = server.status();
+  assert!(local.running);
+  assert!(local.last_error.is_none());
+  assert_eq!(local.endpoint, format!("http://127.0.0.1:{port}/mcp"));
+  let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+  let desktop = f.client.post(&local.endpoint).bearer_auth(&f.desktop).json(&list).send().await.unwrap();
+  assert_eq!(desktop.status(), 200);
+
+  // Exercise the non-default bind on a second loopback address without exposing the test service.
+  cfg.bind_ip = "127.0.0.2".parse().unwrap();
+  server.sync_listener(f.media.clone(), cfg.clone()).await;
+  let moved = server.status();
+  assert!(moved.running);
+  assert!(moved.token.is_empty());
+  let base = format!("http://127.0.0.2:{port}");
+  assert_eq!(moved.endpoint, format!("{base}/media/mcp"));
+  assert!(TcpStream::connect((local.bind_ip, port)).await.is_err());
+  let denied = f
+    .client
+    .post(format!("{base}/mcp"))
+    .bearer_auth(&f.desktop)
+    .header("Host", "127.0.0.1")
+    .header("X-Forwarded-For", "127.0.0.1")
+    .json(&list)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(denied.status(), 404);
+  let tools = || f.client.post(&moved.endpoint).json(&list);
+  assert_eq!(tools().send().await.unwrap().status(), 401);
+  assert_eq!(tools().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
+  let reply: Value = tools().bearer_auth(&f.api).send().await.unwrap().json().await.unwrap();
+  assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 4);
+  let job = f.complete(&prompt("muse", "image"), vec![b"\x89PNG\r\n\x1a\nexample".to_vec()]).await;
+  let url = format!("{base}/v1/files/{}/content", job.files[0].id);
+  let range = || f.client.get(&url).header("Range", "bytes=1-3");
+  assert_eq!(range().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
+  let original = range().bearer_auth(&f.api).send().await.unwrap();
+  assert_eq!(original.status(), 206);
+  assert_eq!(original.bytes().await.unwrap().as_ref(), b"PNG");
+
+  cfg.enabled = false;
+  server.sync_listener(f.media.clone(), cfg).await;
+  assert!(!server.status().running);
+  assert!(TcpStream::connect((moved.bind_ip, port)).await.is_err());
+}
+
+#[tokio::test]
 async fn cached_reads_follow_the_original_request_while_both_muse_accounts_are_busy() {
   let f = Fixture::start().await;
   let png = |shade| {
