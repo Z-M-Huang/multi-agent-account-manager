@@ -203,7 +203,8 @@ Manage both directions under **Built-in Brain → MCP Extensions** on desktop.
 
 1. **Local MCP Server (For Claude Code / Codex)**:
    - Enable the `127.0.0.1` HTTP JSON-RPC 2.0 MCP endpoint (`/mcp`, protocol `2024-11-05`) with custom port and Bearer Token authentication, and click **Copy Claude / Codex Config** to expose Diehao's desktop tools to external coding agents under your Computer Use approval rules.
-   - Change **Listen IP** to a private IPv4 address assigned to this computer and click **Save Local Server** to move the listener. Only the [media routes](docs/media.md) are available there. They require the API Gateway key. HTTP is unencrypted, so use a LAN address only over an encrypted connection.
+   - The read-only endpoint always ends in `/mcp`. To change the address, enter a private IPv4 address assigned to this computer under **Listen IP** and click **Save Local Server**. Desktop control is limited to `127.0.0.1`. HTTP is unencrypted, so use a LAN address only over an encrypted connection.
+   - On the same `/mcp` endpoint, the enabled API Gateway's key grants access to `send_prompt`, `get_request_status`, `list_attachments` and `get_attachment` for eligible single-account aliases. Read originals up to 11 MiB with `resources/read`. For larger files, use the returned `download_path` with separate HTTP authentication and verify the saved SHA-256.
 2. **External MCP Clients (For Built-in Brain)**:
    - Connect **Stdio** or **HTTP (JSON / SSE + optional Bearer Token)** MCP servers (presets for **Playwright Browser**, **Desktop Filesystem**, and **HTTP MCP**), test & discover tools in one click, and let the Built-in Brain invoke them automatically.
 

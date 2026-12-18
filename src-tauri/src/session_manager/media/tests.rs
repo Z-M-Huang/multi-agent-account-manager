@@ -48,7 +48,7 @@ impl Fixture {
         });
       }
     }
-    let access = media.authorize(&api, &desktop).await.unwrap();
+    let Some(McpAccess::Media(access)) = media.authorize(&api, &desktop).await else { panic!("expected media access") };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let context = media.clone();
@@ -75,7 +75,7 @@ impl Fixture {
     let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
     self
       .client
-      .post(format!("{}/media/mcp", self.base))
+      .post(format!("{}/mcp", self.base))
       .bearer_auth(&self.api)
       .json(&req)
       .send()
@@ -120,7 +120,7 @@ async fn saved_mcp_address_survives_restart_without_enabling_the_listener() {
   let status = reopened.get_local_mcp_status();
   assert!(!status.enabled && !status.running);
   assert!(status.token.is_empty());
-  assert_eq!(status.endpoint, "http://10.1.2.3:19732/media/mcp");
+  assert_eq!(status.endpoint, "http://10.1.2.3:19732/mcp");
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -155,11 +155,11 @@ async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
   assert!(moved.running);
   assert!(moved.token.is_empty());
   let base = format!("http://127.0.0.2:{port}");
-  assert_eq!(moved.endpoint, format!("{base}/media/mcp"));
+  assert_eq!(moved.endpoint, format!("{base}/mcp"));
   assert!(TcpStream::connect((local.bind_ip, port)).await.is_err());
   let denied = f
     .client
-    .post(format!("{base}/mcp"))
+    .post(&moved.endpoint)
     .bearer_auth(&f.desktop)
     .header("Host", "127.0.0.1")
     .header("X-Forwarded-For", "127.0.0.1")
@@ -167,13 +167,29 @@ async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
     .send()
     .await
     .unwrap();
-  assert_eq!(denied.status(), 404);
+  assert_eq!(denied.status(), 401);
   let tools = || f.client.post(&moved.endpoint).json(&list);
   assert_eq!(tools().send().await.unwrap().status(), 401);
   assert_eq!(tools().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
   let reply: Value = tools().bearer_auth(&f.api).send().await.unwrap().json().await.unwrap();
   assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 4);
   let job = f.complete(&prompt("muse", "image"), vec![b"\x89PNG\r\n\x1a\nexample".to_vec()]).await;
+  let uri = format!("diehao://media/{}", job.files[0].id);
+  let read: Value = f
+    .client
+    .post(&moved.endpoint)
+    .bearer_auth(&f.api)
+    .json(&json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":uri}}))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let blob = read["result"]["contents"][0]["blob"].as_str().unwrap();
+  assert_eq!(base64::engine::general_purpose::STANDARD.decode(blob).unwrap(), b"\x89PNG\r\n\x1a\nexample");
   let url = format!("{base}/v1/files/{}/content", job.files[0].id);
   let range = || f.client.get(&url).header("Range", "bytes=1-3");
   assert_eq!(range().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
@@ -284,7 +300,7 @@ async fn modern_discovery_and_reads_require_matching_headers() {
       "io.modelcontextprotocol/clientCapabilities":{}
     });
     f.client
-      .post(format!("{}/media/mcp", f.base))
+      .post(format!("{}/mcp", f.base))
       .bearer_auth(&f.api)
       .header("MCP-Protocol-Version", "2026-07-28")
       .header("Mcp-Method", method)
@@ -312,6 +328,42 @@ async fn modern_discovery_and_reads_require_matching_headers() {
 }
 
 #[tokio::test]
+async fn same_mcp_endpoint_preserves_desktop_tools_and_scopes_media_by_credential() {
+  let f = Fixture::start().await;
+  let url = format!("{}/mcp", f.base);
+  let post = |method: &str| f.client.post(&url).json(&json!({"jsonrpc":"2.0","id":1,"method":method}));
+  let list = || post("tools/list");
+  assert_eq!(list().send().await.unwrap().status(), 401);
+  assert_eq!(list().bearer_auth(&f.desktop).header("X-API-Key", &f.api).send().await.unwrap().status(), 401);
+  assert_eq!(list().header("X-API-Key", &f.desktop).send().await.unwrap().status(), 401);
+  assert_eq!(list().bearer_auth(&f.api).header("Origin", "https://example.org").send().await.unwrap().status(), 401);
+  let api: Value = list().header("X-API-Key", &f.api).send().await.unwrap().json().await.unwrap();
+  assert_eq!(api["result"], f.rpc("tools/list", json!({})).await["result"]);
+  let denied = f.rpc("tools/call", json!({"name":"desktop_browser","arguments":{}})).await;
+  assert_eq!(denied["result"]["content"][0]["text"], "unknown_tool");
+  let media = f.rpc("initialize", json!({"protocolVersion":"2025-06-18"})).await;
+  let desktop: Value = post("initialize").bearer_auth(&f.desktop).send().await.unwrap().json().await.unwrap();
+  assert_eq!(desktop["result"]["serverInfo"]["name"], "diehao-desktop");
+  assert_eq!(desktop["result"]["serverInfo"], media["result"]["serverInfo"]);
+  assert_eq!(desktop["result"]["protocolVersion"], "2024-11-05");
+  assert_eq!(desktop["result"]["capabilities"], json!({"tools":{}}));
+  let old = f.client.post(format!("{}/media/mcp", f.base)).bearer_auth(&f.api).send().await.unwrap();
+  assert_eq!(old.status(), 404);
+
+  f.media.manager.inner.lock().await.store.settings.local_gateway.enabled = false;
+  assert_eq!(list().bearer_auth(&f.api).send().await.unwrap().status(), 401);
+  let control: Value = list().bearer_auth(&f.desktop).send().await.unwrap().json().await.unwrap();
+  assert_eq!(control["result"]["tools"], json!(crate::mcp_bridge::desktop_tools_to_mcp_list()));
+  assert_eq!(f.client.get(&url).bearer_auth(&f.desktop).send().await.unwrap().status(), 200);
+  {
+    let mut locked = f.media.manager.inner.lock().await;
+    locked.store.settings.local_gateway.enabled = true;
+    locked.store.settings.local_gateway.api_key = f.desktop.clone();
+  }
+  assert_eq!(list().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
 async fn shared_authority_and_idempotent_submission() {
   let f = Fixture::start().await;
   let list = f.rpc("tools/list", json!({})).await;
@@ -325,8 +377,6 @@ async fn shared_authority_and_idempotent_submission() {
   assert_eq!(template["result"]["resourceTemplates"][0]["uriTemplate"], "diehao://media/{file_id}");
   let desktop = format!("{}/mcp", f.base);
   let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-  let status = f.client.post(&desktop).bearer_auth(&f.api).json(&request).send().await.unwrap().status();
-  assert_eq!(status, 401);
   let control: Value =
     f.client.post(&desktop).bearer_auth(&f.desktop).json(&request).send().await.unwrap().json().await.unwrap();
   assert!(control.to_string().contains("desktop_browser"));
@@ -386,7 +436,9 @@ async fn reopened_receipts_never_resubmit_or_reassign_outputs() {
   job.update(&f.media.manager, "processing", None).await.unwrap();
 
   let reopened = Media { manager: Arc::new(SessionManager::new(f.root.path().into())), app: None };
-  let access = reopened.authorize(&f.api, &f.desktop).await.unwrap();
+  let Some(McpAccess::Media(access)) = reopened.authorize(&f.api, &f.desktop).await else {
+    panic!("expected media access")
+  };
   let reply = reopened.submit(&access, pending).await.unwrap();
   assert_eq!(reply["request_id"], job.id);
   assert_eq!(reply["status"], "failed");
@@ -400,7 +452,9 @@ async fn reopened_receipts_never_resubmit_or_reassign_outputs() {
     let pools = &mut locked.store.settings.local_gateway.pools;
     pools[0].account_keys = pools[1].account_keys.clone();
   }
-  let changed = reopened.authorize(&f.api, &f.desktop).await.unwrap();
+  let Some(McpAccess::Media(changed)) = reopened.authorize(&f.api, &f.desktop).await else {
+    panic!("expected media access")
+  };
   assert_eq!(reopened.metadata(&changed, &saved.files[0].id).await.unwrap_err(), "not_found");
   assert_eq!(reopened.submit(&changed, serde_json::from_value(done).unwrap()).await.unwrap_err(), "not_found");
 }
@@ -426,13 +480,15 @@ async fn registration_permissions_ranges_corruption_and_pruning() {
   assert_eq!(listing["result"]["structuredContent"], http);
   let denied_rpc = f
     .client
-    .post(format!("{}/media/mcp", f.base))
+    .post(format!("{}/mcp", f.base))
     .bearer_auth(&f.desktop)
     .json(&json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":uri}}))
     .send()
     .await
     .unwrap();
-  assert_eq!(denied_rpc.status(), 401);
+  let denied_rpc: Value = denied_rpc.error_for_status().unwrap().json().await.unwrap();
+  assert_eq!(denied_rpc["error"]["code"], -32601);
+  assert!(denied_rpc.get("result").is_none());
   assert_eq!(f.get(&path).header("Origin", "https://example.org").send().await.unwrap().status(), 401);
   let denied = f
     .client
@@ -525,7 +581,7 @@ fn verify(path: &Path, file: &Output, transport: &str) {
 }
 
 #[tokio::test]
-#[ignore = "set DIEHAO_MEDIA_FIXTURES to the directory described in docs/media.md"]
+#[ignore = "set DIEHAO_MEDIA_FIXTURES to a directory with image.png and 8, 15, 25, 50 and 100 MiB MP4s"]
 async fn provider_originals() {
   let f = Fixture::start().await;
   let inputs = PathBuf::from(std::env::var_os("DIEHAO_MEDIA_FIXTURES").unwrap());
@@ -554,7 +610,7 @@ async fn provider_originals() {
 }
 
 #[tokio::test]
-#[ignore = "set DIEHAO_MEDIA_FIXTURES to the directory described in docs/media.md"]
+#[ignore = "set DIEHAO_MEDIA_FIXTURES as for provider_originals, plus 11.mp4 and 11-plus-one.mp4"]
 async fn saved_originals() {
   let f = Fixture::start().await;
   let inputs = PathBuf::from(std::env::var_os("DIEHAO_MEDIA_FIXTURES").unwrap());
@@ -631,7 +687,7 @@ async fn saved_originals() {
     let status = tokio::task::spawn_blocking(move || {
       std::process::Command::new(client)
         .current_dir(workspace.path())
-        .env("TEST_MEDIA_URL", format!("{}/media/mcp", f.base))
+        .env("TEST_MEDIA_URL", format!("{}/mcp", f.base))
         .env("TEST_MEDIA_BEARER", f.api)
         .env("TEST_MEDIA_FILES", json!(manifest).to_string())
         .status()

@@ -6,12 +6,12 @@ use serde_json::{json, Value};
 use std::io::{Error, ErrorKind, Result, SeekFrom};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-const MODERN: &str = "2026-07-28";
+pub(super) const MODERN: &str = "2026-07-28";
 const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const URI: &str = "diehao://media/";
-static BLOB_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(super) static BLOB_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-fn tools(access: &Access) -> Value {
+pub(super) fn tools(access: &Access) -> Value {
   if access.models.is_empty() {
     return json!([]);
   }
@@ -69,7 +69,7 @@ async fn call(media: &Media, access: &Access, name: &str, args: &Value) -> std::
   }
 }
 
-async fn resource(media: &Media, access: &Access, uri: &str) -> std::result::Result<Value, Value> {
+pub(super) async fn resource(media: &Media, access: &Access, uri: &str) -> std::result::Result<Value, Value> {
   let error = |cause: &str| json!({"code":-32002,"message":cause});
   let id = uri.strip_prefix(URI).ok_or_else(|| error("not_found"))?;
   let mut source = media.original(access, id).await.map_err(error)?;
@@ -88,26 +88,21 @@ async fn resource(media: &Media, access: &Access, uri: &str) -> std::result::Res
   Ok(json!({"contents":[{"uri":uri,"mimeType":source.mime,"blob":blob}]}))
 }
 
-async fn rpc(
-  stream: &mut TcpStream,
-  media: &Media,
-  access: &Access,
-  headers: &HashMap<String, String>,
-  body: &[u8],
-) -> Result<()> {
-  let req: Value = match serde_json::from_slice(body) {
-    Ok(req) => req,
-    Err(_) => {
-      return write_http_response(
-        stream,
-        "400 Bad Request",
-        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse_error"}}"#,
-      )
-      .await
-    }
-  };
+pub(super) async fn call_tool(media: &Media, access: &Access, params: &Value, version: Option<&str>) -> Value {
+  let name = params["name"].as_str().unwrap_or_default();
+  match call(media, access, name, &params["arguments"]).await {
+    Ok(data) => tool_result(data, version.is_none_or(|v| v >= "2025-06-18")),
+    Err(cause) => json!({"isError":true, "content":[{"type":"text","text":cause}]}),
+  }
+}
+
+pub(super) fn protocol_version(params: &Value) -> &'static str {
+  let offered = params["protocolVersion"].as_str().unwrap_or_default();
+  LEGACY.iter().copied().find(|v| *v == offered).unwrap_or(LEGACY[0])
+}
+
+pub(super) fn valid_request(req: &Value, headers: &HashMap<String, String>) -> bool {
   let method = req["method"].as_str().unwrap_or_default();
-  let id = &req["id"];
   let params = &req["params"];
   let version = headers.get("mcp-protocol-version").map(String::as_str);
   let claim = params["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str();
@@ -117,68 +112,15 @@ async fn rpc(
     "resources/read" => params["uri"].as_str(),
     _ => None,
   };
-  if req["jsonrpc"] != "2.0"
-    || method.is_empty()
-    || version.is_some_and(|v| v != MODERN && !LEGACY.contains(&v))
-    || (modern
-      && (version != Some(MODERN)
-        || claim != version
-        || !params["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object()
-        || headers.get("mcp-method").map(String::as_str) != Some(method)
-        || headers.get("mcp-name").map(String::as_str) != name))
-  {
-    return write_http_response(
-      stream,
-      "400 Bad Request",
-      &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid_request"}}).to_string(),
-    )
-    .await;
-  }
-  if id.is_null() {
-    return write_http_response(stream, "202 Accepted", "").await;
-  }
-  let info = json!({"name":"diehao-media","version":env!("CARGO_PKG_VERSION")});
-  let capabilities = json!({"tools":{},"resources":{}});
-  let mut reply = json!({"jsonrpc":"2.0","id":id});
-  let _permit;
-  let result = match method {
-    "server/discover" => Ok(json!({"supportedVersions":[MODERN],"capabilities":capabilities})),
-    "initialize" => {
-      let offered = params["protocolVersion"].as_str().unwrap_or_default();
-      let selected = if LEGACY.contains(&offered) { offered } else { LEGACY[0] };
-      Ok(json!({"protocolVersion":selected,"capabilities":capabilities,"serverInfo":info}))
-    }
-    "ping" => Ok(json!({})),
-    "tools/list" => Ok(json!({"tools":tools(access)})),
-    "tools/call" => match call(media, access, name.unwrap_or_default(), &params["arguments"]).await {
-      Ok(data) => Ok(tool_result(data, version.is_none_or(|v| v >= "2025-06-18"))),
-      Err(cause) => Ok(json!({"isError":true, "content":[{"type":"text","text":cause}]})),
-    },
-    "resources/list" => Ok(json!({"resources":[]})),
-    "resources/templates/list" => Ok(json!({"resourceTemplates":[{
-      "name":"original","uriTemplate":"diehao://media/{file_id}","description":"An authorized generated original"
-    }]})),
-    "resources/read" => {
-      _permit = BLOB_READ.acquire().await.map_err(Error::other)?;
-      resource(media, access, name.unwrap_or_default()).await
-    }
-    _ => Err(json!({"code":-32601,"message":"method_not_found"})),
-  };
-  match result {
-    Ok(mut value) => {
-      if modern {
-        value["resultType"] = json!("complete");
-        value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":info});
-        if method.ends_with("/list") || matches!(method, "resources/read" | "server/discover") {
-          value["ttlMs"] = json!(0);
-          value["cacheScope"] = json!("private");
-        }
-      }
-      reply["result"] = value;
-    }
-    Err(error) => reply["error"] = error,
-  }
-  write_http_response(stream, "200 OK", &reply.to_string()).await
+  req["jsonrpc"] == "2.0"
+    && !method.is_empty()
+    && version.is_none_or(|v| v == MODERN || LEGACY.contains(&v))
+    && (!modern
+      || (version == Some(MODERN)
+        && claim == version
+        && params["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object()
+        && headers.get("mcp-method").map(String::as_str) == Some(method)
+        && headers.get("mcp-name").map(String::as_str) == name))
 }
 
 async fn download(stream: &mut TcpStream, mut source: Original, headers: &HashMap<String, String>) -> Result<()> {
@@ -213,7 +155,7 @@ async fn download(stream: &mut TcpStream, mut source: Original, headers: &HashMa
   stream.flush().await
 }
 
-pub(super) async fn handle(
+pub(super) async fn handle_http(
   stream: &mut TcpStream,
   media: &Media,
   access: &Access,
@@ -224,8 +166,6 @@ pub(super) async fn handle(
 ) -> Result<()> {
   let parts: Vec<_> = path.split('/').collect();
   let result = match (method, parts.as_slice()) {
-    ("POST", ["", "media", "mcp"]) => return rpc(stream, media, access, headers, body).await,
-    (_, ["", "media", "mcp"]) => return write_http_response(stream, "405 Method Not Allowed", "").await,
     ("POST", ["", "v1", "requests"]) => match serde_json::from_slice(body) {
       Ok(input) => media.submit(access, input).await,
       Err(_) => Err("invalid_request"),

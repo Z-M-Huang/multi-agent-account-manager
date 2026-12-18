@@ -18,6 +18,11 @@ pub(crate) struct Access {
   routed: HashSet<String>,
 }
 
+pub(crate) enum McpAccess {
+  Desktop,
+  Media(Access),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Prompt {
@@ -138,20 +143,20 @@ impl Access {
 }
 
 impl Media {
-  pub async fn authorize(&self, token: &str, desktop_token: &str) -> Option<Access> {
+  pub async fn authorize(&self, token: &str, desktop_token: &str) -> Option<McpAccess> {
     use crate::browser_bridge::constant_time_eq;
     let locked = self.manager.inner.lock().await;
     let settings = &locked.store.settings;
     let gateway = &settings.local_gateway;
-    if !settings.local_mcp.enabled
-      || !gateway.enabled
-      || gateway.api_key.trim().is_empty()
-      || constant_time_eq(token, desktop_token)
-      || !constant_time_eq(token, &gateway.api_key)
-    {
+    if token.trim().is_empty() || !settings.local_mcp.enabled {
       return None;
     }
-    Some(Access::from_store(&locked.store))
+    let gateway_key = constant_time_eq(token, &gateway.api_key);
+    if constant_time_eq(token, desktop_token) {
+      // An identical gateway key must never grant desktop control.
+      return (!gateway_key).then_some(McpAccess::Desktop);
+    }
+    (gateway.enabled && gateway_key).then(|| McpAccess::Media(Access::from_store(&locked.store)))
   }
 
   async fn reserve(&self, access: &Access, input: &Prompt) -> Result<(Receipt, bool)> {
