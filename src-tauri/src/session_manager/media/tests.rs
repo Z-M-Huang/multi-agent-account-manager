@@ -12,8 +12,8 @@ struct Fixture {
   media: Media,
   access: Access,
   base: String,
-  api: String,
-  desktop: String,
+  token: String,
+  gateway: String,
   client: Client,
 }
 
@@ -25,19 +25,21 @@ impl Fixture {
   async fn start() -> Self {
     let root = TempDir::new().unwrap();
     let media = Media { manager: Arc::new(SessionManager::new(root.path().into())), app: None };
-    let api = generate_bridge_token();
-    let desktop = generate_bridge_token();
+    let token = media.manager.get_local_mcp_status().token;
+    let gateway = generate_bridge_token();
     {
       let mut locked = media.manager.inner.lock().await;
       let store = &mut locked.store;
       store.settings.local_mcp.enabled = true;
-      store.settings.local_gateway.enabled = true;
-      store.settings.local_gateway.api_key = api.clone();
+      store.settings.computer_use.enabled = true;
+      store.settings.local_gateway.api_key = gateway.clone();
+      store.settings.local_mcp.token = token.clone();
       for (model, provider) in [("muse", "muse"), ("hark", "hark"), ("muse-alt", "muse")] {
         let uuid = Uuid::new_v4().to_string();
         let mut acc = super::super::tests::make_test_account(ProviderId::parse(provider).unwrap(), &uuid, model);
         acc.auth_state = AuthState::Authenticated;
         store.accounts.push(acc);
+        store.settings.computer_use.local_brain_agent_keys.push(format!("{provider}:{uuid}"));
         store.settings.local_gateway.pools.push(LocalGatewayPool {
           id: model.into(),
           name: model.into(),
@@ -48,27 +50,27 @@ impl Fixture {
         });
       }
     }
-    let Some(McpAccess::Media(access)) = media.authorize(&api, &desktop).await else { panic!("expected media access") };
+    let access = media.authorize(&token, &token).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let context = media.clone();
-    let token = desktop.clone();
+    let expected = token.clone();
     tokio::spawn(async move {
       loop {
         let (socket, _) = listener.accept().await.unwrap();
         let ctx = context.clone();
-        let key = token.clone();
+        let key = expected.clone();
         tokio::spawn(async move {
           crate::mcp_bridge::handle_local_mcp_http(socket, ctx, &key).await.unwrap();
         });
       }
     });
     let client = crate::platform::new_reqwest_client_builder().no_proxy().build().unwrap();
-    Self { root, media, access, base, api, desktop, client }
+    Self { root, media, access, base, token, gateway, client }
   }
 
   fn get(&self, path: &str) -> RequestBuilder {
-    self.client.get(format!("{}{path}", self.base)).bearer_auth(&self.api)
+    self.client.get(format!("{}{path}", self.base)).bearer_auth(&self.token)
   }
 
   async fn rpc(&self, method: &str, params: Value) -> Value {
@@ -76,7 +78,7 @@ impl Fixture {
     self
       .client
       .post(format!("{}/mcp", self.base))
-      .bearer_auth(&self.api)
+      .bearer_auth(&self.token)
       .json(&req)
       .send()
       .await
@@ -108,6 +110,86 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn upstream_token_adds_media_to_desktop_tools_without_a_gateway() {
+  let f = Fixture::start().await;
+  let targets = {
+    let mut locked = f.media.manager.inner.lock().await;
+    locked.store.settings.local_gateway = Default::default();
+    SessionManager::resolve_local_brain_targets(&locked.store)
+  };
+  let muse: Vec<_> = targets
+    .into_iter()
+    .filter_map(|target| match target {
+      direct_chat::ResolvedBrainTarget::Protocol { account, .. } if account.provider_id.is_muse() => {
+        Some(AccountKey { provider_id: account.provider_id, uuid: account.uuid })
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(f.access.models["muse"], muse);
+  let reply = f.rpc("tools/list", json!({})).await;
+  let tools = reply["result"]["tools"].as_array().unwrap();
+  let desktop = crate::mcp_bridge::desktop_tools_to_mcp_list();
+  assert_eq!(tools.len(), desktop.len() + 4);
+  assert_eq!(tools[..desktop.len()], desktop);
+  let send = tools.iter().find(|t| t["name"] == "send_prompt").unwrap();
+  assert_eq!(send["inputSchema"]["properties"]["model"]["enum"], json!(["hark", "muse"]));
+  assert!(!reply.to_string().contains(&f.access.models["muse"][0].uuid));
+  let input = prompt("muse", "image");
+  let job = f.complete(&input, vec![b"\x89PNG\r\n\x1a\nbrain".to_vec()]).await;
+  assert_eq!(job.account, f.access.models["muse"][0]);
+  let path = format!("/v1/files/{}/content", job.files[0].id);
+  let uri = format!("diehao://media/{}", job.files[0].id);
+  {
+    let mut locked = f.media.manager.inner.lock().await;
+    locked.store.settings.computer_use.local_brain_agent_keys.reverse();
+  }
+  let retry = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input})).await;
+  assert_eq!(retry["result"]["structuredContent"]["request_id"], job.id);
+  assert_eq!(f.get(&path).send().await.unwrap().status(), 200);
+  let next = f.media.authorize(&f.token, &f.token).await.unwrap();
+  let (next, _) = f.media.reserve(&next, &serde_json::from_value(prompt("muse", "image")).unwrap()).await.unwrap();
+  assert_eq!(next.account, f.access.models["muse"][1]);
+  {
+    let mut locked = f.media.manager.inner.lock().await;
+    locked.store.settings.computer_use.local_brain_agent_keys.pop();
+    locked.store.accounts[1].auth_state = AuthState::LoggedOut;
+  }
+  let denied = f.rpc("resources/read", json!({"uri":uri})).await;
+  assert_eq!(denied["error"]["message"], "not_found");
+  assert_eq!(f.get(&path).header("Range", "bytes=0-1").send().await.unwrap().status(), 404);
+  let access = f.media.authorize(&f.token, &f.token).await.unwrap();
+  assert!(!access.models.contains_key("hark"));
+  assert_eq!(access.models["muse"], vec![next.account]);
+}
+
+#[tokio::test]
+#[cfg(not(has_local_extensions))]
+async fn imported_gateway_cannot_grant_access_outside_the_visible_brain_selection() {
+  let f = Fixture::start().await;
+  let job = f.complete(&prompt("muse", "image"), vec![b"\x89PNG\r\n\x1a\nfixture".to_vec()]).await;
+  {
+    let mut locked = f.media.manager.inner.lock().await;
+    let store = &mut locked.store;
+    store.settings.local_gateway.enabled = true;
+    store.settings.computer_use.local_brain_agent_keys = vec![format!("hark:{}", store.accounts[1].uuid)];
+  }
+  let list = f.rpc("tools/list", json!({})).await;
+  let send = list["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "send_prompt").unwrap();
+  assert_eq!(send["inputSchema"]["properties"]["model"]["enum"], json!(["hark"]));
+  assert_eq!(f.get(&format!("/v1/requests/{}", job.id)).send().await.unwrap().status(), 404);
+  let read = f.rpc("resources/read", json!({"uri":format!("diehao://media/{}", job.files[0].id)})).await;
+  assert_eq!(read["error"]["message"], "not_found");
+  f.media.manager.inner.lock().await.store.accounts[1].auth_state = AuthState::Unknown;
+  let list = f.rpc("tools/list", json!({})).await;
+  let tools = list["result"]["tools"].as_array().unwrap();
+  assert_eq!(tools.len(), 14);
+  assert!(tools[10]["inputSchema"]["properties"]["model"].get("enum").is_none());
+  let send = f.rpc("tools/call", json!({"name":"send_prompt","arguments":prompt("muse","video")})).await;
+  assert_eq!(send["result"]["content"][0]["text"], "account_unavailable");
+}
+
+#[tokio::test]
 async fn saved_mcp_address_survives_restart_without_enabling_the_listener() {
   let root = TempDir::new().unwrap();
   {
@@ -119,13 +201,13 @@ async fn saved_mcp_address_survives_restart_without_enabling_the_listener() {
   let reopened = SessionManager::new(root.path().into());
   let status = reopened.get_local_mcp_status();
   assert!(!status.enabled && !status.running);
-  assert!(status.token.is_empty());
+  assert!(!status.token.is_empty());
   assert_eq!(status.endpoint, "http://10.1.2.3:19732/mcp");
 }
 
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
-async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
+async fn changing_mcp_address_preserves_tools_and_approval() {
   use crate::mcp_bridge::LocalMcpServerRuntime;
   use crate::storage::LocalMcpServerConfig;
   use tokio::net::{TcpListener, TcpStream};
@@ -133,7 +215,7 @@ async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
   let f = Fixture::start().await;
   let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let port = busy.local_addr().unwrap().port();
-  let mut cfg = LocalMcpServerConfig { enabled: true, port, token: f.desktop.clone(), ..Default::default() };
+  let mut cfg = LocalMcpServerConfig { enabled: true, port, token: f.token.clone(), ..Default::default() };
   let server = LocalMcpServerRuntime::new(cfg.clone());
   server.sync_listener(f.media.clone(), cfg.clone()).await;
   assert!(!server.status().running);
@@ -145,7 +227,7 @@ async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
   assert!(local.last_error.is_none());
   assert_eq!(local.endpoint, format!("http://127.0.0.1:{port}/mcp"));
   let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-  let desktop = f.client.post(&local.endpoint).bearer_auth(&f.desktop).json(&list).send().await.unwrap();
+  let desktop = f.client.post(&local.endpoint).bearer_auth(&f.token).json(&list).send().await.unwrap();
   assert_eq!(desktop.status(), 200);
 
   // Exercise the non-default bind on a second loopback address without exposing the test service.
@@ -153,32 +235,37 @@ async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
   server.sync_listener(f.media.clone(), cfg.clone()).await;
   let moved = server.status();
   assert!(moved.running);
-  assert!(moved.token.is_empty());
+  assert!(moved.token == local.token);
   let base = format!("http://127.0.0.2:{port}");
   assert_eq!(moved.endpoint, format!("{base}/mcp"));
   assert!(TcpStream::connect((local.bind_ip, port)).await.is_err());
-  let denied = f
+  f.media.manager.inner.lock().await.store.settings.computer_use.enabled = false;
+  let attempted = f
     .client
     .post(&moved.endpoint)
-    .bearer_auth(&f.desktop)
+    .bearer_auth(&f.token)
     .header("Host", "127.0.0.1")
     .header("X-Forwarded-For", "127.0.0.1")
-    .json(&list)
+    .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_screenshot","arguments":{}}}))
     .send()
     .await
+    .unwrap()
+    .json::<Value>()
+    .await
     .unwrap();
-  assert_eq!(denied.status(), 401);
+  assert!(attempted["result"]["content"][0]["text"].as_str().unwrap().contains("尚未开启"));
+  f.media.manager.inner.lock().await.store.settings.computer_use.enabled = true;
   let tools = || f.client.post(&moved.endpoint).json(&list);
   assert_eq!(tools().send().await.unwrap().status(), 401);
-  assert_eq!(tools().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
-  let reply: Value = tools().bearer_auth(&f.api).send().await.unwrap().json().await.unwrap();
-  assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 4);
+  assert_eq!(tools().bearer_auth(&f.gateway).send().await.unwrap().status(), 401);
+  let reply: Value = tools().bearer_auth(&f.token).send().await.unwrap().json().await.unwrap();
+  assert_eq!(reply, desktop.json::<Value>().await.unwrap());
   let job = f.complete(&prompt("muse", "image"), vec![b"\x89PNG\r\n\x1a\nexample".to_vec()]).await;
   let uri = format!("diehao://media/{}", job.files[0].id);
   let read: Value = f
     .client
     .post(&moved.endpoint)
-    .bearer_auth(&f.api)
+    .bearer_auth(&f.token)
     .json(&json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":uri}}))
     .send()
     .await
@@ -192,10 +279,18 @@ async fn changing_mcp_address_moves_the_listener_and_keeps_desktop_local() {
   assert_eq!(base64::engine::general_purpose::STANDARD.decode(blob).unwrap(), b"\x89PNG\r\n\x1a\nexample");
   let url = format!("{base}/v1/files/{}/content", job.files[0].id);
   let range = || f.client.get(&url).header("Range", "bytes=1-3");
-  assert_eq!(range().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
-  let original = range().bearer_auth(&f.api).send().await.unwrap();
+  assert_eq!(range().bearer_auth(&f.gateway).send().await.unwrap().status(), 401);
+  let original = range().bearer_auth(&f.token).send().await.unwrap();
   assert_eq!(original.status(), 206);
   assert_eq!(original.bytes().await.unwrap().as_ref(), b"PNG");
+
+  cfg.token = generate_bridge_token();
+  f.media.manager.inner.lock().await.store.settings.local_mcp.token = cfg.token.clone();
+  assert_eq!(tools().bearer_auth(&f.token).send().await.unwrap().status(), 401);
+  server.sync_listener(f.media.clone(), cfg.clone()).await;
+  assert_eq!(range().bearer_auth(&f.token).send().await.unwrap().status(), 401);
+  assert_eq!(tools().bearer_auth(&cfg.token).send().await.unwrap().status(), 200);
+  assert_eq!(range().bearer_auth(&cfg.token).send().await.unwrap().status(), 206);
 
   cfg.enabled = false;
   server.sync_listener(f.media.clone(), cfg).await;
@@ -216,21 +311,20 @@ async fn cached_reads_follow_the_original_request_while_both_muse_accounts_are_b
   let (mut first, fresh) = f.media.reserve(&f.access, &input).await.unwrap();
   assert!(fresh);
   first.update(&f.media.manager, "retrieving", None).await.unwrap();
-  let second = f.complete(&prompt("muse-alt", "image"), vec![white.clone()]).await;
+  f.media.manager.inner.lock().await.store.settings.computer_use.local_brain_agent_keys.reverse();
+  let reordered = f.media.authorize(&f.token, &f.token).await.unwrap();
+  let next = serde_json::from_value(prompt("muse", "image")).unwrap();
+  let (second, fresh) = f.media.reserve(&reordered, &next).await.unwrap();
+  assert!(fresh);
+  let second = f.finish(second, next.kind, vec![white.clone()]).await;
   let pending = f.get(&format!("/v1/requests/{}", first.id)).send().await.unwrap().json::<Value>().await.unwrap();
   assert_eq!(pending["status"], "retrieving");
   assert_eq!(pending["files"], json!([]));
   let first = f.finish(first, input.kind, vec![black.clone()]).await;
-  assert_eq!(first.account, f.access.models["muse"]);
-  assert_eq!(second.account, f.access.models["muse-alt"]);
+  assert_eq!(first.account, f.access.models["muse"][0]);
+  assert_eq!(second.account, f.access.models["muse"][1]);
   assert_ne!(first.account, second.account);
 
-  {
-    let mut locked = f.media.manager.inner.lock().await;
-    let pools = &mut locked.store.settings.local_gateway.pools;
-    pools[0].model_alias = "muse-alt".into();
-    pools[2].model_alias = "muse".into();
-  }
   let _first = f.media.manager.acquire_account_protocol_channel(&first.account).await.unwrap();
   let _second = f.media.manager.acquire_account_protocol_channel(&second.account).await.unwrap();
   tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -251,7 +345,7 @@ async fn cached_reads_follow_the_original_request_while_both_muse_accounts_are_b
   .await
   .expect("cached reads must not wait on either provider channel");
 
-  f.media.manager.inner.lock().await.store.settings.local_gateway.pools[0].enabled = false;
+  f.media.manager.inner.lock().await.store.settings.computer_use.local_brain_agent_keys.pop();
   let file = &first.files[0].id;
   let denied = f.rpc("resources/read", json!({"uri":format!("diehao://media/{file}")})).await;
   assert_eq!(denied["error"]["message"], "not_found");
@@ -267,19 +361,30 @@ async fn multi_account_submissions_require_the_gateway_before_reserving_a_job() 
   let f = Fixture::start().await;
   {
     let mut locked = f.media.manager.inner.lock().await;
+    locked.store.settings.local_gateway.enabled = true;
     let pools = &mut locked.store.settings.local_gateway.pools;
+    pools[0].model_alias = "muse-pool".into();
     let second = pools[2].account_keys[0].clone();
     pools[0].account_keys.push(second);
   }
   for strategy in [RoundRobin, Failover] {
-    f.media.manager.inner.lock().await.store.settings.local_gateway.pools[0].strategy = strategy;
-    let input = prompt("muse", "video");
+    let access = {
+      let mut locked = f.media.manager.inner.lock().await;
+      locked.store.settings.local_gateway.pools[0].strategy = strategy;
+      Access::from_gateway(&locked.store)
+    };
+    assert_eq!(access.models["muse-alt"][0], f.access.models["muse"][1]);
+    let input = prompt("muse-pool", "video");
+    let request = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(f.media.submit(&access, request).await.unwrap_err(), "gateway_routing_required");
+    let expected = if cfg!(has_local_extensions) { "gateway_routing_required" } else { "not_found" };
     let mcp = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input})).await;
     assert_eq!(mcp["result"]["isError"], true);
-    assert_eq!(mcp["result"]["content"][0]["text"], "gateway_routing_required");
-    let http = f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.api).json(&input).send().await.unwrap();
-    assert_eq!(http.status(), 400);
-    assert_eq!(http.json::<Value>().await.unwrap()["error"], "gateway_routing_required");
+    assert_eq!(mcp["result"]["content"][0]["text"], expected);
+    let http =
+      f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.token).json(&input).send().await.unwrap();
+    assert_eq!(http.status(), if cfg!(has_local_extensions) { 400 } else { 404 });
+    assert_eq!(http.json::<Value>().await.unwrap()["error"], expected);
   }
   let locked = f.media.manager.inner.lock().await;
   let count: i64 = locked
@@ -301,7 +406,7 @@ async fn modern_discovery_and_reads_require_matching_headers() {
     });
     f.client
       .post(format!("{}/mcp", f.base))
-      .bearer_auth(&f.api)
+      .bearer_auth(&f.token)
       .header("MCP-Protocol-Version", "2026-07-28")
       .header("Mcp-Method", method)
       .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
@@ -328,39 +433,117 @@ async fn modern_discovery_and_reads_require_matching_headers() {
 }
 
 #[tokio::test]
-async fn same_mcp_endpoint_preserves_desktop_tools_and_scopes_media_by_credential() {
+async fn one_mcp_token_preserves_desktop_approval_and_rejects_gateway_credentials() {
   let f = Fixture::start().await;
   let url = format!("{}/mcp", f.base);
   let post = |method: &str| f.client.post(&url).json(&json!({"jsonrpc":"2.0","id":1,"method":method}));
   let list = || post("tools/list");
   assert_eq!(list().send().await.unwrap().status(), 401);
-  assert_eq!(list().bearer_auth(&f.desktop).header("X-API-Key", &f.api).send().await.unwrap().status(), 401);
-  assert_eq!(list().header("X-API-Key", &f.desktop).send().await.unwrap().status(), 401);
-  assert_eq!(list().bearer_auth(&f.api).header("Origin", "https://example.org").send().await.unwrap().status(), 401);
-  let api: Value = list().header("X-API-Key", &f.api).send().await.unwrap().json().await.unwrap();
-  assert_eq!(api["result"], f.rpc("tools/list", json!({})).await["result"]);
-  let denied = f.rpc("tools/call", json!({"name":"desktop_browser","arguments":{}})).await;
-  assert_eq!(denied["result"]["content"][0]["text"], "unknown_tool");
-  let media = f.rpc("initialize", json!({"protocolVersion":"2025-06-18"})).await;
-  let desktop: Value = post("initialize").bearer_auth(&f.desktop).send().await.unwrap().json().await.unwrap();
-  assert_eq!(desktop["result"]["serverInfo"]["name"], "diehao-desktop");
-  assert_eq!(desktop["result"]["serverInfo"], media["result"]["serverInfo"]);
-  assert_eq!(desktop["result"]["protocolVersion"], "2024-11-05");
-  assert_eq!(desktop["result"]["capabilities"], json!({"tools":{}}));
-  let old = f.client.post(format!("{}/media/mcp", f.base)).bearer_auth(&f.api).send().await.unwrap();
+  assert_eq!(list().bearer_auth(&f.token).header("X-API-Key", &f.token).send().await.unwrap().status(), 401);
+  assert_eq!(list().header("X-API-Key", &f.token).send().await.unwrap().status(), 401);
+  assert_eq!(list().bearer_auth(&f.token).header("Origin", "https://example.org").send().await.unwrap().status(), 401);
+  assert_eq!(list().bearer_auth(&f.gateway).send().await.unwrap().status(), 401);
+  let legacy: Value = post("initialize").bearer_auth(&f.token).send().await.unwrap().json().await.unwrap();
+  assert_eq!(legacy["result"]["protocolVersion"], "2024-11-05");
+  let init = f.rpc("initialize", json!({"protocolVersion":"2024-11-05"})).await;
+  assert_eq!(init["result"]["serverInfo"]["name"], "diehao-desktop");
+  assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+  assert_eq!(init["result"]["capabilities"], json!({"tools":{},"resources":{}}));
+  let old = f.client.post(format!("{}/media/mcp", f.base)).bearer_auth(&f.token).send().await.unwrap();
   assert_eq!(old.status(), 404);
-
-  f.media.manager.inner.lock().await.store.settings.local_gateway.enabled = false;
-  assert_eq!(list().bearer_auth(&f.api).send().await.unwrap().status(), 401);
-  let control: Value = list().bearer_auth(&f.desktop).send().await.unwrap().json().await.unwrap();
-  assert_eq!(control["result"]["tools"], json!(crate::mcp_bridge::desktop_tools_to_mcp_list()));
-  assert_eq!(f.client.get(&url).bearer_auth(&f.desktop).send().await.unwrap().status(), 200);
+  f.media.manager.inner.lock().await.store.settings.computer_use.enabled = false;
+  let denied = f.rpc("tools/call", json!({"name":"desktop_screenshot","arguments":{}})).await;
+  assert_eq!(denied["result"]["isError"], true);
+  assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("尚未开启"));
   {
     let mut locked = f.media.manager.inner.lock().await;
-    locked.store.settings.local_gateway.enabled = true;
-    locked.store.settings.local_gateway.api_key = f.desktop.clone();
+    locked.store.settings.computer_use.local_brain_agent_keys.clear();
+    locked.store.settings.computer_use.enabled = true;
+    locked.store.settings.computer_use.approval_mode = crate::storage::ComputerUseApprovalMode::AlwaysAsk;
   }
-  assert_eq!(list().bearer_auth(&f.desktop).send().await.unwrap().status(), 401);
+  let control = f.rpc("tools/list", json!({})).await;
+  assert_eq!(control["result"]["tools"].as_array().unwrap().len(), 14);
+  assert_eq!(f.client.get(&url).bearer_auth(&f.token).send().await.unwrap().status(), 200);
+  let denied = f.rpc("tools/call", json!({"name":"desktop_mouse","arguments":{"action":"click"}})).await;
+  assert_eq!(denied["result"]["isError"], true);
+  assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("每次询问"));
+  f.media.manager.inner.lock().await.store.settings.computer_use.approval_mode =
+    crate::storage::ComputerUseApprovalMode::AutoGuiAskShell;
+  let denied = f.rpc("tools/call", json!({"name":"desktop_shell","arguments":{}})).await;
+  assert_eq!(denied["result"]["isError"], true);
+  assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("完全自动"));
+  f.media.manager.inner.lock().await.store.settings.local_mcp.enabled = false;
+  assert_eq!(list().bearer_auth(&f.token).send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn media_permissions_cover_mcp_http_and_ranges() {
+  use crate::storage::ComputerUseApprovalMode;
+
+  let f = Fixture::start().await;
+  let input = prompt("muse", "image");
+  let job = f.complete(&input, vec![b"\x89PNG\r\n\x1a\nfixture".to_vec()]).await;
+  let id = &job.files[0].id;
+  let uri = format!("diehao://media/{id}");
+  let path = format!("/v1/files/{id}/content");
+  let url = format!("{}{path}", f.base);
+  let api_key = || f.client.get(&url).header("X-API-Key", &f.token);
+  assert_eq!(api_key().send().await.unwrap().status(), 401);
+  assert_eq!(api_key().bearer_auth(&f.token).send().await.unwrap().status(), 401);
+
+  f.media.manager.inner.lock().await.store.settings.computer_use.approval_mode = ComputerUseApprovalMode::AlwaysAsk;
+  let send = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input})).await;
+  assert_eq!(send["result"]["content"][0]["text"], "permission_denied");
+  let post = f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.token).json(&input);
+  assert_eq!(post.send().await.unwrap().status(), 403);
+  assert_eq!(f.get(&path).header("Range", "bytes=0-1").send().await.unwrap().status(), 206);
+  assert!(f.rpc("resources/read", json!({"uri":uri})).await["result"]["contents"][0]["blob"].is_string());
+  for (name, args) in [
+    ("get_request_status", json!({"request_id":job.id})),
+    ("list_attachments", json!({"request_id":job.id})),
+    ("get_attachment", json!({"file_id":id})),
+  ] {
+    let read = f.rpc("tools/call", json!({"name":name,"arguments":args})).await;
+    assert_eq!(read["result"]["isError"], false);
+  }
+
+  f.media.manager.inner.lock().await.store.settings.computer_use.enabled = false;
+  assert_eq!(f.get(&path).header("Range", "bytes=0-1").send().await.unwrap().status(), 403);
+  assert_eq!(f.get(&format!("/v1/files/{id}")).send().await.unwrap().status(), 403);
+  assert_eq!(f.get(&format!("/v1/requests/{}/files", job.id)).send().await.unwrap().status(), 403);
+  assert_eq!(f.rpc("resources/read", json!({"uri":uri})).await["error"]["message"], "permission_denied");
+}
+
+#[tokio::test]
+async fn queued_generation_rechecks_permissions_and_records_the_next_eligible_account() {
+  let f = Fixture::start().await;
+  let candidates = &f.access.models["muse"];
+  for disable in [true, false] {
+    let input = serde_json::from_value(prompt("muse", "video")).unwrap();
+    let (mut job, _) = f.media.reserve(&f.access, &input).await.unwrap();
+    let first = f.media.manager.acquire_account_protocol_channel(&candidates[0]).await;
+    let second = f.media.manager.acquire_account_protocol_channel(&candidates[1]).await;
+    let mut queued = Box::pin(f.media.generate(&mut job, &input, candidates));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    if disable {
+      f.media.manager.inner.lock().await.store.settings.computer_use.enabled = false;
+      drop(first);
+      assert_eq!(queued.await, Err("permission_denied"));
+      f.media.manager.inner.lock().await.store.settings.computer_use.enabled = true;
+      continue;
+    }
+    f.media.manager.inner.lock().await.store.accounts[0].auth_state = AuthState::LoggedOut;
+    drop(first);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    drop(second);
+    // No application handle is supplied, so the attempt stops before reading provider credentials.
+    assert_eq!(queued.await, Err("account_unavailable"));
+    let current = f.media.authorize(&f.token, &f.token).await.unwrap();
+    let (replay, fresh) = f.media.reserve(&current, &input).await.unwrap();
+    assert!(!fresh);
+    assert_eq!(replay.id, job.id);
+    assert_eq!(replay.account, candidates[1]);
+  }
 }
 
 #[tokio::test]
@@ -368,24 +551,17 @@ async fn shared_authority_and_idempotent_submission() {
   let f = Fixture::start().await;
   let list = f.rpc("tools/list", json!({})).await;
   let tools = list["result"]["tools"].as_array().unwrap();
-  assert_eq!(tools.len(), 4);
-  assert!(tools.iter().all(|t| !t["name"].as_str().unwrap().starts_with("desktop")));
+  assert_eq!(tools.len(), 14);
+  assert!(tools.iter().any(|t| t["name"] == "send_prompt"));
   let init = f.rpc("initialize", json!({"protocolVersion":"2025-06-18"})).await;
   assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
   assert!(init["result"]["capabilities"]["resources"].is_object());
   let template = f.rpc("resources/templates/list", json!({})).await;
   assert_eq!(template["result"]["resourceTemplates"][0]["uriTemplate"], "diehao://media/{file_id}");
-  let desktop = format!("{}/mcp", f.base);
-  let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-  let control: Value =
-    f.client.post(&desktop).bearer_auth(&f.desktop).json(&request).send().await.unwrap().json().await.unwrap();
-  assert!(control.to_string().contains("desktop_browser"));
-  assert!(!control.to_string().contains("send_prompt"));
-
   let mut input = prompt("muse", "video");
-  let guard = f.media.manager.acquire_account_protocol_channel(&f.access.models["muse"]).await;
+  let guard = f.media.manager.acquire_account_protocol_channel(&f.access.models["muse"][0]).await;
   let rpc = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input}));
-  let post = f.client.post(format!("{}/v1/requests", f.base)).header("X-API-Key", &f.api).json(&input);
+  let post = f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.token).json(&input);
   let (mcp, http) = tokio::join!(rpc, post.send());
   let first: Value = http.unwrap().json().await.unwrap();
   let request_id = first["request_id"].as_str().unwrap();
@@ -398,10 +574,10 @@ async fn shared_authority_and_idempotent_submission() {
   let bad = f.rpc("tools/call", json!({"name":"send_prompt","arguments":invalid})).await;
   assert_eq!(bad["result"]["content"][0]["text"], "invalid_request");
   drop(guard);
-  let _settled = f.media.manager.acquire_account_protocol_channel(&f.access.models["muse"]).await;
+  let _settled = f.media.manager.acquire_account_protocol_channel(&f.access.models["muse"][0]).await;
   input["prompt"] = json!("different");
   let conflict =
-    f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.api).json(&input).send().await.unwrap();
+    f.client.post(format!("{}/v1/requests", f.base)).bearer_auth(&f.token).json(&input).send().await.unwrap();
   assert_eq!(conflict.status(), 409);
   let status = f.get(&format!("/v1/requests/{request_id}")).send().await.unwrap().json::<Value>().await.unwrap();
   assert_eq!(status["error"], "account_unavailable");
@@ -410,17 +586,13 @@ async fn shared_authority_and_idempotent_submission() {
   assert_eq!(events.iter().filter(|e| e.contains("event=accepted")).count(), 1);
   assert!(events.iter().any(|e| e.contains("[ERROR]") && e.contains("event=account_unavailable")));
   assert!(events.iter().any(|e| e.contains("event=replay")));
-  assert!(!logs.contains(&f.api) && !logs.contains("fixture-only prompt"));
+  assert!(!logs.contains(&f.token) && !logs.contains("fixture-only prompt"));
   for line in events {
     println!("{line}");
   }
-  let mut locked = f.media.manager.inner.lock().await;
-  let pools = &mut locked.store.settings.local_gateway.pools;
-  let another = pools[1].account_keys[0].clone();
-  pools[0].account_keys.push(another);
-  drop(locked);
+  f.media.manager.inner.lock().await.store.settings.computer_use.local_brain_agent_keys.remove(0);
   let denied = f.rpc("tools/call", json!({"name":"send_prompt","arguments":input})).await;
-  assert_eq!(denied["result"]["content"][0]["text"], "gateway_routing_required");
+  assert_eq!(denied["result"]["content"][0]["text"], "not_found");
 }
 
 #[tokio::test]
@@ -436,9 +608,7 @@ async fn reopened_receipts_never_resubmit_or_reassign_outputs() {
   job.update(&f.media.manager, "processing", None).await.unwrap();
 
   let reopened = Media { manager: Arc::new(SessionManager::new(f.root.path().into())), app: None };
-  let Some(McpAccess::Media(access)) = reopened.authorize(&f.api, &f.desktop).await else {
-    panic!("expected media access")
-  };
+  let access = reopened.authorize(&f.token, &f.token).await.unwrap();
   let reply = reopened.submit(&access, pending).await.unwrap();
   assert_eq!(reply["request_id"], job.id);
   assert_eq!(reply["status"], "failed");
@@ -447,14 +617,8 @@ async fn reopened_receipts_never_resubmit_or_reassign_outputs() {
   assert_eq!(replay["request_id"], saved.id);
   assert_eq!(replay["files"][0]["id"], saved.files[0].id);
   assert_eq!(replay["files"][0]["status"], "available");
-  {
-    let mut locked = reopened.manager.inner.lock().await;
-    let pools = &mut locked.store.settings.local_gateway.pools;
-    pools[0].account_keys = pools[1].account_keys.clone();
-  }
-  let Some(McpAccess::Media(changed)) = reopened.authorize(&f.api, &f.desktop).await else {
-    panic!("expected media access")
-  };
+  reopened.manager.inner.lock().await.store.settings.computer_use.local_brain_agent_keys.remove(0);
+  let changed = reopened.authorize(&f.token, &f.token).await.unwrap();
   assert_eq!(reopened.metadata(&changed, &saved.files[0].id).await.unwrap_err(), "not_found");
   assert_eq!(reopened.submit(&changed, serde_json::from_value(done).unwrap()).await.unwrap_err(), "not_found");
 }
@@ -481,19 +645,17 @@ async fn registration_permissions_ranges_corruption_and_pruning() {
   let denied_rpc = f
     .client
     .post(format!("{}/mcp", f.base))
-    .bearer_auth(&f.desktop)
+    .bearer_auth(&f.gateway)
     .json(&json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":uri}}))
     .send()
     .await
     .unwrap();
-  let denied_rpc: Value = denied_rpc.error_for_status().unwrap().json().await.unwrap();
-  assert_eq!(denied_rpc["error"]["code"], -32601);
-  assert!(denied_rpc.get("result").is_none());
+  assert_eq!(denied_rpc.status(), 401);
   assert_eq!(f.get(&path).header("Origin", "https://example.org").send().await.unwrap().status(), 401);
   let denied = f
     .client
     .get(format!("{}{path}", f.base))
-    .bearer_auth(&f.desktop)
+    .bearer_auth(&f.gateway)
     .header("Range", "bytes=0-1")
     .send()
     .await
@@ -538,12 +700,12 @@ async fn registration_permissions_ranges_corruption_and_pruning() {
   assert!(!cached.exists());
   assert_eq!(f.get(&path).send().await.unwrap().status(), 410);
   assert_eq!(f.rpc("resources/read", json!({"uri":uri})).await["error"]["message"], "evicted");
-  f.media.manager.inner.lock().await.store.settings.local_gateway.pools[0].enabled = false;
+  f.media.manager.inner.lock().await.store.settings.computer_use.local_brain_agent_keys.remove(0);
   assert_eq!(f.get(&path).send().await.unwrap().status(), 404);
   assert_eq!(f.rpc("resources/read", json!({"uri":uri})).await["error"]["message"], "not_found");
   assert_eq!(f.get(&format!("/v1/requests/{}/files", a.id)).send().await.unwrap().status(), 404);
   assert_eq!(f.get(&format!("/v1/files/{}", b.files[0].id)).send().await.unwrap().status(), 200);
-  f.media.manager.inner.lock().await.store.settings.local_gateway.enabled = false;
+  f.media.manager.inner.lock().await.store.settings.local_mcp.enabled = false;
   assert_eq!(f.get(&path).send().await.unwrap().status(), 401);
 }
 
@@ -688,7 +850,7 @@ async fn saved_originals() {
       std::process::Command::new(client)
         .current_dir(workspace.path())
         .env("TEST_MEDIA_URL", format!("{}/mcp", f.base))
-        .env("TEST_MEDIA_BEARER", f.api)
+        .env("TEST_MEDIA_BEARER", f.token)
         .env("TEST_MEDIA_FILES", json!(manifest).to_string())
         .status()
     })

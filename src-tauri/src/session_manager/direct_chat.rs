@@ -49,16 +49,22 @@ impl SessionManager {
     true
   }
 
+  pub(super) fn protocol_brain_account<'a>(
+    store: &'a AccountsStoreFile,
+    raw_pid: &str,
+    raw_uuid: &str,
+  ) -> Option<&'a AccountRecord> {
+    let pid = ProviderId::parse(raw_pid)?;
+    let norm_uuid = normalize_uuid(raw_uuid)?;
+    store.accounts.iter().find(|a| a.provider_id == pid && a.uuid == norm_uuid && a.auth_state != AuthState::LoggedOut)
+  }
+
   fn resolve_protocol_brain_target(
     store: &AccountsStoreFile,
     raw_pid: &str,
     raw_uuid: &str,
   ) -> Option<ResolvedBrainTarget> {
-    let pid = ProviderId::parse(raw_pid)?;
-    let norm_uuid = normalize_uuid(raw_uuid)?;
-    let acc = store.accounts.iter().find(|a| {
-      a.provider_id == pid && a.uuid == norm_uuid && a.auth_state != AuthState::LoggedOut
-    })?;
+    let acc = Self::protocol_brain_account(store, raw_pid, raw_uuid)?;
     let proxy_url = Self::resolve_account_effective_proxy(store, acc).ok().flatten();
     let timezone = acc.timezone.clone().or_else(|| {
       acc.proxy_pool_id.as_deref().and_then(|pool_id| {

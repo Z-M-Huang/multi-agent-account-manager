@@ -7409,9 +7409,12 @@ where
 }
 
 #[cfg(desktop)]
-pub(crate) async fn submit_media_turn(params: MuseStudioSendParams) -> MuseStudioOutcome {
+pub(crate) async fn submit_media_turn(
+  params: MuseStudioSendParams,
+  checkpoint: SubmissionCheckpoint<'_, bool>,
+) -> MuseStudioOutcome {
   // Only matching history can establish ownership of the original, including after a stream timeout.
-  send_studio_inner(params, None, |_, _| async { Ok(()) }, true).await
+  send_studio_inner(params, None, |_, _| checkpoint(true), true).await
 }
 
 async fn send_studio_inner<F, Fut>(

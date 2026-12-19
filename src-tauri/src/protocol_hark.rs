@@ -1499,8 +1499,9 @@ pub(crate) async fn send_media_request(
   cookie_header: &str,
   timezone: Option<&str>,
   prompt: &str,
+  checkpoint: SubmissionCheckpoint<'_, bool>,
 ) -> ProtocolOutcome<ProtocolReply> {
-  send_and_poll_inner(proxy_url, cookie_header, timezone, prompt, &[], None, None, None, true).await
+  send_and_poll_inner(proxy_url, cookie_header, timezone, prompt, &[], None, None, Some(checkpoint), true).await
 }
 
 async fn send_and_poll_inner(

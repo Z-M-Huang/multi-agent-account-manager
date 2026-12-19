@@ -1,6 +1,6 @@
 use super::*;
 use crate::observability::log_event;
-use crate::protocol_client::ProtocolOutcome;
+use crate::protocol_client::{ProtocolOutcome, SubmissionCheckpoint};
 use crate::protocol_muse::{self as muse, MuseStudioOutcome};
 use crate::sync_bundle::sha256_hex_bytes;
 use rusqlite::{params, OptionalExtension};
@@ -13,14 +13,10 @@ pub(crate) const MCP_MAX_BYTES: u64 = 11 * 1024 * 1024;
 static PROCESS: LazyLock<String> = LazyLock::new(|| Uuid::new_v4().to_string());
 type Result<T> = std::result::Result<T, &'static str>;
 
+#[derive(Default)]
 pub(crate) struct Access {
-  pub models: HashMap<String, AccountKey>,
+  pub models: HashMap<String, Vec<AccountKey>>,
   routed: HashSet<String>,
-}
-
-pub(crate) enum McpAccess {
-  Desktop,
-  Media(Access),
 }
 
 #[derive(Deserialize)]
@@ -70,7 +66,7 @@ pub(crate) struct Media {
 impl Receipt {
   fn decode(raw: &str, access: &Access) -> Result<Self> {
     let mut job: Self = serde_json::from_str(raw).map_err(|_| "storage_unavailable")?;
-    if !access.models.values().any(|key| key == &job.account) {
+    if !access.models.values().any(|keys| keys.contains(&job.account)) {
       return Err("not_found");
     }
     if job.process != *PROCESS && matches!(job.status.as_str(), "pending" | "processing" | "retrieving") {
@@ -114,56 +110,82 @@ impl Receipt {
 
 impl Access {
   fn from_store(store: &AccountsStoreFile) -> Self {
-    let mut models = HashMap::new();
-    let mut routed = HashSet::new();
+    let gateway = &store.settings.local_gateway;
+    // Profiles can retain private pools even when this build has no gateway controls.
+    if cfg!(has_local_extensions) && gateway.enabled && !gateway.pools.is_empty() {
+      return Self::from_gateway(store);
+    }
+    let mut access = Self::default();
+    for raw in &store.settings.computer_use.local_brain_agent_keys {
+      access.add_account(store, raw, None);
+    }
+    access
+  }
+
+  fn from_gateway(store: &AccountsStoreFile) -> Self {
+    let mut access = Self::default();
     let mut seen = HashSet::new();
     for pool in store.settings.local_gateway.pools.iter().filter(|p| p.enabled) {
       let alias = &pool.model_alias;
       // Only the gateway extension can apply a multi-account pool's routing policy.
       if !seen.insert(alias) || pool.account_keys.len() != 1 {
-        models.remove(alias);
-        routed.insert(alias.clone());
+        access.models.remove(alias);
+        access.routed.insert(alias.clone());
         continue;
       }
-      let Some((provider, uuid)) = pool.account_keys[0].split_once(':') else { continue };
-      let Some(pid) = ProviderId::parse(provider) else { continue };
-      if !(pid.is_muse() || pid.is_hark()) || Uuid::parse_str(uuid).is_err() {
-        continue;
-      }
-      if store
-        .accounts
-        .iter()
-        .any(|a| a.provider_id == pid && a.uuid == uuid && a.auth_state == AuthState::Authenticated)
-      {
-        models.insert(alias.clone(), AccountKey { provider_id: pid, uuid: uuid.into() });
-      }
+      access.add_account(store, &pool.account_keys[0], Some(alias));
     }
-    Self { models, routed }
+    access
+  }
+
+  fn add_account(&mut self, store: &AccountsStoreFile, raw: &str, alias: Option<&str>) {
+    let Some((provider, uuid)) = raw.split_once(':') else { return };
+    let Some(account) = SessionManager::protocol_brain_account(store, provider, uuid) else { return };
+    if account.auth_state == AuthState::Authenticated
+      && (account.provider_id.is_muse() || account.provider_id.is_hark())
+    {
+      let model = alias.unwrap_or(account.provider_id.as_str());
+      self
+        .models
+        .entry(model.into())
+        .or_default()
+        .push(AccountKey { provider_id: account.provider_id.clone(), uuid: account.uuid.clone() });
+    }
   }
 }
 
 impl Media {
-  pub async fn authorize(&self, token: &str, desktop_token: &str) -> Option<McpAccess> {
+  pub async fn authorize(&self, token: &str, expected_token: &str) -> Option<Access> {
     use crate::browser_bridge::constant_time_eq;
-    let locked = self.manager.inner.lock().await;
-    let settings = &locked.store.settings;
-    let gateway = &settings.local_gateway;
-    if token.trim().is_empty() || !settings.local_mcp.enabled {
+    if token.is_empty() || !constant_time_eq(token, expected_token) {
       return None;
     }
-    let gateway_key = constant_time_eq(token, &gateway.api_key);
-    if constant_time_eq(token, desktop_token) {
-      // An identical gateway key must never grant desktop control.
-      return (!gateway_key).then_some(McpAccess::Desktop);
+    let locked = self.manager.inner.lock().await;
+    let server = &locked.store.settings.local_mcp;
+    // An already accepted connection can finish reading its headers after a token reset.
+    if !server.enabled || (!server.token.is_empty() && !constant_time_eq(token, &server.token)) {
+      return None;
     }
-    (gateway.enabled && gateway_key).then(|| McpAccess::Media(Access::from_store(&locked.store)))
+    Some(Access::from_store(&locked.store))
+  }
+
+  async fn check_permission(&self, name: &str) -> Result<()> {
+    let settings = self.manager.get_computer_use_settings().await;
+    if crate::mcp_bridge::tool_denial(&settings, name, &Value::Null).is_some() {
+      return Err("permission_denied");
+    }
+    Ok(())
   }
 
   async fn reserve(&self, access: &Access, input: &Prompt) -> Result<(Receipt, bool)> {
     if access.routed.contains(&input.model) {
       return Err("gateway_routing_required");
     }
-    let account = access.models.get(&input.model).ok_or("not_found")?.clone();
+    if access.models.is_empty() {
+      return Err("account_unavailable");
+    }
+    let accounts = access.models.get(&input.model).ok_or("not_found")?;
+    let account = accounts.first().ok_or("not_found")?.clone();
     if input.prompt.trim().is_empty()
       || input.prompt.len() > 64 * 1024
       || !matches!(input.kind.as_str(), "image" | "video")
@@ -199,7 +221,7 @@ impl Media {
     })?;
     if let Some(raw) = existing {
       let prior = Receipt::decode(&raw, access)?;
-      if prior.fingerprint != job.fingerprint || prior.account != job.account {
+      if prior.fingerprint != job.fingerprint || !accounts.contains(&prior.account) {
         return Err("idempotency_conflict");
       }
       prior.log("DEBUG", "replay");
@@ -210,14 +232,16 @@ impl Media {
   }
 
   pub async fn submit(&self, access: &Access, input: Prompt) -> Result<Value> {
+    self.check_permission("send_prompt").await?;
     let (mut job, fresh) = self.reserve(access, &input).await?;
     if !fresh {
       return self.describe(&job).await;
     }
     let response = json!({"request_id":job.id, "status":"pending", "files":[]});
+    let candidates = access.models[&input.model].clone();
     let media = self.clone();
     tokio::spawn(async move {
-      let result = media.generate(&mut job, input).await;
+      let result = media.generate(&mut job, &input, &candidates).await;
       let (status, error) = match result {
         Ok(()) if !job.files.is_empty() => ("completed", None),
         Ok(()) => ("completed", Some("original_missing")),
@@ -247,6 +271,7 @@ impl Media {
   }
 
   pub async fn status(&self, access: &Access, id: &str) -> Result<Value> {
+    self.check_permission("get_request_status").await?;
     self.describe(&self.lookup(access, id).await?).await
   }
 
@@ -270,11 +295,13 @@ impl Media {
   }
 
   pub async fn metadata(&self, access: &Access, id: &str) -> Result<Value> {
+    self.check_permission("get_attachment").await?;
     let (request, file) = self.registered(access, id).await?;
     Ok(file.metadata(&request, self.open(&file).await))
   }
 
   pub async fn original(&self, access: &Access, id: &str) -> Result<Original> {
+    self.check_permission("get_attachment").await?;
     let (request, file) = self.registered(access, id).await?;
     let result = self.open(&file).await;
     if let Err(cause) = result.as_ref() {
@@ -373,18 +400,50 @@ impl Output {
 }
 
 impl Media {
-  async fn generate(&self, job: &mut Receipt, input: Prompt) -> Result<()> {
-    let account_key = job.account.clone();
-    let key = &account_key;
-    let _guard = self.manager.acquire_account_protocol_channel(key).await;
+  async fn generate(&self, job: &mut Receipt, input: &Prompt, candidates: &[AccountKey]) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut failure = "account_unavailable";
+    for key in candidates {
+      let _guard = self.manager.acquire_account_protocol_channel(key).await;
+      {
+        let locked = self.manager.inner.lock().await;
+        let settings = &locked.store.settings;
+        if !settings.local_mcp.enabled
+          || crate::mcp_bridge::tool_denial(&settings.computer_use, "send_prompt", &Value::Null).is_some()
+        {
+          return Err("permission_denied");
+        }
+        if !Access::from_store(&locked.store).models.get(&input.model).is_some_and(|keys| keys.contains(key)) {
+          continue;
+        }
+      }
+      job.account = key.clone();
+      job.update(&self.manager, "processing", None).await?;
+      let started = AtomicBool::new(false);
+      // Once a write begins, even an uncertain result must stay with this account.
+      let checkpoint: SubmissionCheckpoint<'_, bool> = &|sending| {
+        started.fetch_or(sending, Ordering::Relaxed);
+        Box::pin(async { Ok(()) })
+      };
+      match self.generate_on_account(job, input, key, checkpoint).await {
+        Err(cause @ ("proxy_unavailable" | "provider_auth_required" | "provider_failed"))
+          if !started.load(Ordering::Relaxed) => failure = cause,
+        result => return result,
+      }
+    }
+    Err(failure)
+  }
+
+  async fn generate_on_account(
+    &self,
+    job: &mut Receipt,
+    input: &Prompt,
+    key: &AccountKey,
+    checkpoint: SubmissionCheckpoint<'_, bool>,
+  ) -> Result<()> {
     let (proxy, timezone, root) = {
       let locked = self.manager.inner.lock().await;
-      if !locked.store.settings.local_gateway.enabled
-        || !locked.store.settings.local_mcp.enabled
-        || Access::from_store(&locked.store).models.get(&input.model) != Some(key)
-      {
-        return Err("account_unavailable");
-      }
       let account = locked
         .store
         .accounts
@@ -403,12 +462,11 @@ impl Media {
     let app = self.app.as_ref().ok_or("account_unavailable")?;
     let cookie =
       self.manager.read_protocol_cookie_header_for_key(app, key).await.map_err(|_| "provider_auth_required")?;
-    job.update(&self.manager, "processing", None).await?;
     let originals = if key.provider_id.is_muse() {
-      self.muse_originals(job, &input, proxy.as_ref(), &cookie).await?
+      self.muse_originals(job, input, proxy.as_ref(), &cookie, checkpoint).await?
     } else if key.provider_id.is_hark() {
       let reply =
-        match crate::protocol_hark::send_media_request(proxy.as_ref(), &cookie, timezone.as_deref(), &input.prompt)
+        match crate::protocol_hark::send_media_request(proxy.as_ref(), &cookie, timezone.as_deref(), &input.prompt, checkpoint)
           .await
         {
           ProtocolOutcome::Ok(reply) => reply,
@@ -425,7 +483,7 @@ impl Media {
     } else {
       return Err("unsupported_provider");
     };
-    self.cache_originals(job, root, input.kind, originals).await
+    self.cache_originals(job, root, input.kind.clone(), originals).await
   }
 
   async fn cache_originals(
@@ -459,9 +517,10 @@ impl Media {
     input: &Prompt,
     proxy: Option<&Url>,
     cookie: &str,
+    checkpoint: SubmissionCheckpoint<'_, bool>,
   ) -> Result<Vec<Result<Vec<u8>>>> {
     let node = Uuid::new_v4().to_string();
-    let outcome = muse::submit_media_turn(muse::MuseStudioSendParams {
+    let params = muse::MuseStudioSendParams {
       account_uuid: job.account.uuid.clone(),
       proxy_url: proxy.cloned(),
       cookie_header: cookie.into(),
@@ -475,8 +534,8 @@ impl Media {
       max_media_bytes: muse::MUSE_MAX_LOCAL_STREAM_BYTES as usize,
       auto_approve: false,
       expected_media_kind: Some(input.kind.clone()),
-    })
-    .await;
+    };
+    let outcome = muse::submit_media_turn(params, checkpoint).await;
     let session = match outcome {
       MuseStudioOutcome::Completed { session_id, .. } => {
         job.update(&self.manager, "retrieving", None).await?;

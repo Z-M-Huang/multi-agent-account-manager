@@ -11,12 +11,13 @@ const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 const URI: &str = "diehao://media/";
 pub(super) static BLOB_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-pub(super) fn tools(access: &Access) -> Value {
-  if access.models.is_empty() {
-    return json!([]);
-  }
+pub(super) fn tools(access: &Access) -> Vec<Value> {
   let mut models: Vec<_> = access.models.keys().collect();
   models.sort();
+  let mut model = json!({"type":"string"});
+  if !models.is_empty() {
+    model["enum"] = json!(models);
+  }
   let tool = |name: &str, description: &str, properties: Value| {
     let required: Vec<_> = properties.as_object().unwrap().keys().collect();
     json!({"name":name, "description":description, "inputSchema":{
@@ -24,19 +25,19 @@ pub(super) fn tools(access: &Access) -> Value {
     }})
   };
   let request = json!({"request_id":{"type":"string"}});
-  json!([
+  vec![
     tool(
       "send_prompt",
       "Generate once. Reuse the same UUID when retrying this submission.",
       json!({
-        "model":{"type":"string","enum":models}, "kind":{"type":"string","enum":["image","video"]},
+        "model":model, "kind":{"type":"string","enum":["image","video"]},
         "prompt":{"type":"string"}, "idempotency_key":{"type":"string","format":"uuid"}
-      })
+      }),
     ),
     tool("get_request_status", "Poll generation and original availability.", request.clone()),
     tool("list_attachments", "List registered outputs for this request.", request),
-    tool("get_attachment", "Check one original before reading it.", json!({"file_id":{"type":"string"}}))
-  ])
+    tool("get_attachment", "Check one original before reading it.", json!({"file_id":{"type":"string"}})),
+  ]
 }
 
 fn tool_result(data: Value, links: bool) -> Value {
@@ -97,7 +98,7 @@ pub(super) async fn call_tool(media: &Media, access: &Access, params: &Value, ve
 }
 
 pub(super) fn protocol_version(params: &Value) -> &'static str {
-  let offered = params["protocolVersion"].as_str().unwrap_or_default();
+  let offered = params["protocolVersion"].as_str().unwrap_or("2024-11-05");
   LEGACY.iter().copied().find(|v| *v == offered).unwrap_or(LEGACY[0])
 }
 
@@ -183,6 +184,8 @@ pub(super) async fn handle_http(
     Ok(value) => ("200 OK", value),
     Err(cause) => {
       let status = match cause {
+        "permission_denied" => "403 Forbidden",
+        "account_unavailable" => "503 Service Unavailable",
         "not_found" => "404 Not Found",
         "evicted" => "410 Gone",
         "unavailable" | "storage_unavailable" => "503 Service Unavailable",

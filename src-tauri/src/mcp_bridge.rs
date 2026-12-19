@@ -2,7 +2,6 @@ mod media;
 
 use crate::browser_bridge::generate_bridge_token;
 use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
-use crate::session_manager::media::McpAccess;
 use crate::session_manager::SessionManager;
 use crate::storage::{
   default_local_mcp_port, ComputerUseApprovalMode, LocalMcpServerConfig, LocalMcpStatus,
@@ -11,7 +10,6 @@ use crate::storage::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -829,7 +827,6 @@ impl LocalMcpServerRuntime {
   pub fn status(&self) -> LocalMcpStatus {
     let cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
     let port = if cfg.port >= 1024 { cfg.port } else { default_local_mcp_port() };
-    let desktop = cfg.bind_ip == Ipv4Addr::LOCALHOST;
     let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
     LocalMcpStatus {
       supported: true,
@@ -837,7 +834,7 @@ impl LocalMcpServerRuntime {
       running: self.running.load(Ordering::SeqCst),
       bind_ip: cfg.bind_ip,
       port,
-      token: if desktop { cfg.token } else { String::new() },
+      token: cfg.token,
       endpoint: format!("http://{}:{port}{LOCAL_MCP_PATH}", cfg.bind_ip),
       last_error,
     }
@@ -1072,6 +1069,22 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
   Ok((req_line, headers, body))
 }
 
+pub(crate) fn tool_denial(
+  cu_settings: &crate::storage::ComputerUseSettings,
+  tool_name: &str,
+  tool_args: &Value,
+) -> Option<&'static str> {
+  if !cu_settings.enabled {
+    return Some("叠号中尚未开启「允许 AI 助手控制当前电脑」开关。");
+  }
+  match (classify_tool_risk(tool_name, tool_args), cu_settings.approval_mode) {
+    (DesktopToolRisk::ReadOnly, _) => None,
+    (_, ComputerUseApprovalMode::AlwaysAsk) => Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。"),
+    (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some("本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。"),
+    _ => None,
+  }
+}
+
 pub(crate) async fn handle_local_mcp_http(
   mut stream: TcpStream,
   context: crate::session_manager::media::Media,
@@ -1093,38 +1106,17 @@ pub(crate) async fn handle_local_mcp_http(
       .await
       .map_err(|e| e.to_string());
   }
-  let token = match (headers.get("x-api-key"), headers.contains_key("authorization")) {
-    (Some(value), false) => value.as_str(),
-    (None, true) => presented_token,
-    _ => "",
+  let Some(access) = context.authorize(presented_token, expected_token).await
+    .filter(|_| !headers.contains_key("origin") && !headers.contains_key("x-api-key")) else {
+    return write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#)
+      .await
+      .map_err(|e| e.to_string());
   };
-  let access = match context.authorize(token, expected_token).await {
-    // Only the original socket and a local peer can reach desktop tools, regardless of forwarded headers.
-    Some(McpAccess::Desktop)
-      if (path == LOCAL_MCP_PATH || desktop_health)
-        && !headers.contains_key("x-api-key")
-        && stream.local_addr().map_err(|e| e.to_string())?.ip() == Ipv4Addr::LOCALHOST
-        && stream.peer_addr().map_err(|e| e.to_string())?.ip().is_loopback() =>
-    {
-      McpAccess::Desktop
-    }
-    Some(McpAccess::Media(access)) if !headers.contains_key("origin") => {
-      if path != LOCAL_MCP_PATH {
-        return media::handle_http(&mut stream, &context, &access, method, path, &headers, &body)
-          .await
-          .map_err(|e| e.to_string());
-      }
-      if method != "POST" {
-        return write_http_response(&mut stream, "405 Method Not Allowed", "").await.map_err(|e| e.to_string());
-      }
-      McpAccess::Media(access)
-    }
-    _ => {
-      return write_http_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#)
-        .await
-        .map_err(|e| e.to_string());
-    }
-  };
+  if path.starts_with("/v1/") {
+    return media::handle_http(&mut stream, &context, &access, method, path, &headers, &body)
+      .await
+      .map_err(|e| e.to_string());
+  }
   if method == "GET" {
     return write_http_response(
       &mut stream,
@@ -1134,17 +1126,16 @@ pub(crate) async fn handle_local_mcp_http(
     .await
     .map_err(|e| e.to_string());
   }
+  if method != "POST" {
+    return write_http_response(&mut stream, "405 Method Not Allowed", "").await.map_err(|e| e.to_string());
+  }
   let req: Value = match serde_json::from_slice(&body) {
     Ok(v) => v,
-    Err(err) => {
-      let message = match access {
-        McpAccess::Desktop => err.to_string(),
-        McpAccess::Media(_) => "parse_error".into(),
-      };
+    Err(_) => {
       return write_http_response(
         &mut stream,
         "400 Bad Request",
-        &json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32700, "message": message } }).to_string(),
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse_error"}}"#,
       )
       .await
       .map_err(|e| e.to_string());
@@ -1155,8 +1146,7 @@ pub(crate) async fn handle_local_mcp_http(
   let method = req["method"].as_str().unwrap_or_default();
   let params = &req["params"];
   let version = headers.get("mcp-protocol-version").map(String::as_str);
-  let media_client = matches!(access, McpAccess::Media(_));
-  if media_client && !media::valid_request(&req, &headers) {
+  if !media::valid_request(&req, &headers) {
     return write_http_response(
       &mut stream,
       "400 Bad Request",
@@ -1166,53 +1156,32 @@ pub(crate) async fn handle_local_mcp_http(
     .map_err(|e| e.to_string());
   }
   if method == "notifications/initialized" || id.is_null() {
-    let body = if media_client { "" } else { "{}" };
-    return write_http_response(&mut stream, "202 Accepted", body).await.map_err(|e| e.to_string());
+    return write_http_response(&mut stream, "202 Accepted", "").await.map_err(|e| e.to_string());
   }
 
   let info = json!({"name":"diehao-desktop","version":env!("CARGO_PKG_VERSION")});
-  let capabilities = if media_client { json!({"tools":{},"resources":{}}) } else { json!({"tools":{}}) };
+  let capabilities = json!({"tools":{},"resources":{}});
   let success = |result: Value| {
     let mut reply = json!({"jsonrpc":"2.0","id":id});
     reply["result"] = result;
     reply
   };
   let _permit;
-  let mut reply = match (method, &access) {
-    ("initialize", _) => {
-      let protocol = match access {
-        McpAccess::Desktop => "2024-11-05",
-        McpAccess::Media(_) => media::protocol_version(params),
-      };
+  let mut reply = match method {
+    "initialize" => {
+      let protocol = media::protocol_version(params);
       success(json!({"protocolVersion":protocol,"capabilities":capabilities,"serverInfo":info}))
     }
-    ("tools/list", _) => {
-      let tools = match &access {
-        McpAccess::Desktop => Value::Array(desktop_tools_to_mcp_list()),
-        McpAccess::Media(grant) => media::tools(grant),
-      };
+    "tools/list" => {
+      let mut tools = desktop_tools_to_mcp_list();
+      tools.extend(media::tools(&access));
       success(json!({"tools":tools}))
     }
-    ("tools/call", McpAccess::Media(grant)) => success(media::call_tool(&context, grant, params, version).await),
-    ("tools/call", McpAccess::Desktop) => {
+    "tools/call" if params["name"].as_str().is_some_and(|name| name.starts_with("desktop_")) => {
       let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
       let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
       let cu_settings = context.manager.get_computer_use_settings().await;
-      if !cu_settings.enabled {
-        json!({
-          "jsonrpc": "2.0",
-          "id": id,
-          "result": {
-            "content": [{ "type": "text", "text": "叠号中尚未开启「允许 AI 助手控制当前电脑」开关。" }],
-            "isError": true
-          }
-        })
-      } else if let Some(policy_err) = match (classify_tool_risk(tool_name, &tool_args), cu_settings.approval_mode) {
-        (DesktopToolRisk::ReadOnly, _) => None,
-        (_, ComputerUseApprovalMode::AlwaysAsk) => Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。"),
-        (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some("本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。"),
-        _ => None,
-      } {
+      if let Some(policy_err) = tool_denial(&cu_settings, tool_name, &tool_args) {
         json!({
           "jsonrpc": "2.0",
           "id": id,
@@ -1256,33 +1225,26 @@ pub(crate) async fn handle_local_mcp_http(
         }
       }
     }
-    ("server/discover", McpAccess::Media(_)) => {
-      success(json!({"supportedVersions":[media::MODERN],"capabilities":capabilities}))
-    }
-    ("ping", McpAccess::Media(_)) => success(json!({})),
-    ("resources/list", McpAccess::Media(_)) => success(json!({"resources":[]})),
-    ("resources/templates/list", McpAccess::Media(_)) => success(json!({
+    "tools/call" => success(media::call_tool(&context, &access, params, version).await),
+    "server/discover" => success(json!({"supportedVersions":[media::MODERN],"capabilities":capabilities})),
+    "ping" => success(json!({})),
+    "resources/list" => success(json!({"resources":[]})),
+    "resources/templates/list" => success(json!({
       "resourceTemplates":[{
         "name":"original","uriTemplate":"diehao://media/{file_id}","description":"An authorized generated original"
       }]
     })),
-    ("resources/read", McpAccess::Media(grant)) => {
+    "resources/read" => {
       _permit = media::BLOB_READ.acquire().await.map_err(|e| e.to_string())?;
       let uri = params["uri"].as_str().unwrap_or_default();
-      match media::resource(&context, grant, uri).await {
+      match media::resource(&context, &access, uri).await {
         Ok(result) => success(result),
         Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error}),
       }
     }
-    (other, _) => {
-      let message = match access {
-        McpAccess::Desktop => format!("Method not found: {other}"),
-        McpAccess::Media(_) => "method_not_found".into(),
-      };
-      json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":message}})
-    }
+    _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method_not_found"}}),
   };
-  if media_client && version == Some(media::MODERN) {
+  if version == Some(media::MODERN) {
     if let Some(result) = reply.get_mut("result") {
       result["resultType"] = json!("complete");
       result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":info});
