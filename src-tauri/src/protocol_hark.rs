@@ -32,6 +32,13 @@ struct HarkMsgState {
   attachments: Vec<Value>,
   pending_approval: Option<DirectApprovalRequest>,
   first_seen_order: u64,
+  provider_order: [Option<u64>; 2],
+}
+
+const HARK_ORDER_FIELDS: [&str; 2] = ["seq", "createdAt"];
+
+fn hark_provider_order(value: &Value, previous: Option<&HarkMsgState>) -> [Option<u64>; 2] {
+  std::array::from_fn(|i| value[HARK_ORDER_FIELDS[i]].as_u64().or_else(|| previous.and_then(|m| m.provider_order[i])))
 }
 
 fn allocate_hark_seen_order(messages: &HashMap<String, HarkMsgState>, id: &str) -> u64 {
@@ -643,6 +650,7 @@ fn upsert_hark_approval_state(
       attachments: Vec::new(),
       pending_approval: Some(req),
       first_seen_order: seen_order,
+      provider_order: [None; 2],
     },
   );
 }
@@ -672,7 +680,7 @@ fn apply_hark_frame_val_with_ctx(
       let mut entries: Vec<_> = obj.iter().collect();
       let mut batch = None;
       if originals_only {
-        let sequence = ["seq", "createdAt"].into_iter().find(|key| {
+        let sequence = HARK_ORDER_FIELDS.into_iter().find(|key| {
           let mut seen = HashSet::new();
           entries.iter().all(|(_, m)| m[*key].as_u64().is_some_and(|n| seen.insert(n)))
         });
@@ -738,6 +746,7 @@ fn apply_hark_frame_val_with_ctx(
                     attachments: Vec::new(),
                     pending_approval: None,
                     first_seen_order: seen_order,
+                    provider_order: [None; 2],
                   },
                 );
               }
@@ -753,6 +762,7 @@ fn apply_hark_frame_val_with_ctx(
             let fields = p.get("fields").unwrap_or(p);
             let extracted_approval = extract_hark_pending_approval(fields, cid, ignored_request_ids);
             if let Some(existing) = messages.get_mut(id) {
+              existing.provider_order = hark_provider_order(fields, Some(existing));
               if let Some(c) = fields
                 .get("content")
                 .or_else(|| fields.get("text"))
@@ -914,6 +924,7 @@ fn upsert_hark_msg_with_ctx(
       attachments,
       pending_approval,
       first_seen_order: seen_order,
+      provider_order: hark_provider_order(m, messages.get(id)),
     },
   );
 }
@@ -2066,16 +2077,24 @@ fn evaluate_hark_poll_state_inner(
   pre_poll_ok: bool,
   originals_only: bool,
 ) -> Option<HarkPollDecision> {
+  // Use one comparable timeline for the entire turn, including later backfills.
+  let provider_index = (0..HARK_ORDER_FIELDS.len()).find(|&i| {
+    let mut seen = HashSet::new();
+    originals_only && messages.values().filter(|m| !before_ids.contains(&m.id))
+      .all(|m| m.provider_order[i].is_some_and(|n| seen.insert(n)))
+  });
+  let order = |m: &HarkMsgState| provider_index.and_then(|i| m.provider_order[i]).unwrap_or(m.first_seen_order);
+  let user_in_poll = |m: &&HarkMsgState| m.role.eq_ignore_ascii_case("user") && !before_ids.contains(&m.id);
   let exp_order = if originals_only || !pre_poll_ok {
     expected_response_id
       .and_then(|exp| messages.get(exp))
-      .map(|m| m.first_seen_order)
+      .map(order)
   } else {
     None
   };
   let ambiguous_turn = originals_only && exp_order.is_some_and(|start| {
     messages.values()
-      .filter(|m| m.first_seen_order == start && m.role.eq_ignore_ascii_case("user"))
+      .filter(user_in_poll).filter(|m| order(m) == start)
       .nth(1)
       .is_some()
   });
@@ -2083,8 +2102,8 @@ fn evaluate_hark_poll_state_inner(
   let next_turn = if originals_only {
     exp_order.and_then(|start| {
       messages.values()
-        .filter(|m| m.role.eq_ignore_ascii_case("user") && m.first_seen_order > start)
-        .map(|m| m.first_seen_order)
+        .filter(user_in_poll).filter(|m| order(m) > start)
+        .map(order)
         .min()
     })
   } else {
@@ -2096,7 +2115,7 @@ fn evaluate_hark_poll_state_inner(
       if !m.role.eq_ignore_ascii_case("assistant") || before_ids.contains(&m.id) {
         return false;
       }
-      if next_turn.is_some_and(|end| m.first_seen_order >= end) {
+      if next_turn.is_some_and(|end| order(m) >= end) {
         return false;
       }
       if originals_only && pre_poll_ok && exp_order.is_none() {
@@ -2105,7 +2124,7 @@ fn evaluate_hark_poll_state_inner(
       if originals_only || !pre_poll_ok {
         return expected_response_id.is_some_and(|exp| m.id == exp)
           || (!ambiguous_turn && exp_order.is_some_and(|ord| {
-            m.first_seen_order > ord || (originals_only && pre_poll_ok && m.first_seen_order == ord)
+            order(m) > ord || (originals_only && pre_poll_ok && order(m) == ord)
           }));
       }
       true
@@ -2131,8 +2150,8 @@ fn evaluate_hark_poll_state_inner(
     raw_candidates
   };
   new_assistant.sort_by(|a, b| {
-    a.first_seen_order
-      .cmp(&b.first_seen_order)
+    order(a)
+      .cmp(&order(b))
       .then_with(|| a.id.cmp(&b.id))
   });
 
@@ -2627,6 +2646,27 @@ mod tests {
   }
 
   #[test]
+  fn media_poll_orders_backfilled_attachments_across_snapshots() {
+    for key in ["seq", "createdAt"] {
+      let mut messages = HashMap::new();
+      apply_hark_frame_val(&serde_json::json!({"type":"snapshot","messages":{
+        "expected":{"role":"assistant",(key):2,"content":"done"},
+        "next":{"role":"user",(key):4}
+      }}), &mut messages);
+      apply_hark_frame_val(&serde_json::json!({"type":"snapshot","messages":{
+        "prior":{"role":"assistant",(key):1,"attachments":[{"id":"prior"}]},
+        "followup":{"role":"assistant",(key):3,"attachments":[{"id":"original"}]},
+        "unrelated":{"role":"assistant",(key):5,"attachments":[{"id":"wrong"}]}
+      }}), &mut messages);
+      for pre_poll_ok in [false, true] {
+        let Some(HarkPollDecision::Complete(_, media)) = media_decision(&messages, &HashSet::new(), pre_poll_ok)
+        else { panic!("expected a completed response") };
+        assert_eq!(media, vec![serde_json::json!({"id":"original"})]);
+      }
+    }
+  }
+
+  #[test]
   fn media_poll_uses_sequence_or_rejects_ambiguous_snapshot_followups() {
     for ordered in [true, false] {
       let mut messages = HashMap::new();
@@ -2784,6 +2824,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 1,
+        provider_order: [None; 2],
       },
     );
     split_msgs.insert(
@@ -2799,6 +2840,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 2,
+        provider_order: [None; 2],
       },
     );
     let mut emitted = String::new();
@@ -3018,6 +3060,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 1,
+        provider_order: [None; 2],
       },
     );
     let mut emitted_pre = String::new();
@@ -3048,6 +3091,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 2,
+        provider_order: [None; 2],
       },
     );
     let res_match_exp = evaluate_hark_poll_state_inner(
@@ -3077,6 +3121,7 @@ mod tests {
         attachments: Vec::new(),
         pending_approval: None,
         first_seen_order: 3,
+        provider_order: [None; 2],
       },
     );
     let res_multi = evaluate_hark_poll_state_inner(

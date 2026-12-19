@@ -9097,23 +9097,45 @@ pub(crate) async fn sync_studio_muse_request_result(
 
 struct MuseCompletion {
   seq: Option<i64>,
-  replay: Option<HashMap<usize, u64>>,
+  replay: Option<HashMap<Option<i64>, Vec<Option<u64>>>>,
 }
 
 impl MuseCompletion {
-  fn update_replay(&mut self, entries: &[&Value]) {
+  fn replay_indices(&mut self, entries: &[&Value]) -> HashSet<usize> {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let fingerprint = |entry: &&Value| {
+    let first_page = self.replay.is_none();
+    let replay = self.replay.get_or_insert_with(HashMap::new);
+    let mut positions = HashMap::new();
+    let mut unchanged = HashSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+      let seq = self.seq.and(entry.get("seq").and_then(Value::as_i64));
+      if seq.zip(self.seq).is_some_and(|(seq, done)| seq > done) {
+        continue;
+      }
+      // Late historical entries may shift positions, and multiple events can share a sequence.
+      let position = positions.entry(seq).or_insert(0);
+      let hashes = replay.entry(seq).or_default();
       let mut hasher = DefaultHasher::new();
       entry.hash(&mut hasher);
-      hasher.finish()
-    };
-    // A rewritten entry stays live even if it later returns to its first observed state.
-    if let Some(replay) = &mut self.replay {
-      replay.retain(|&index, hash| entries.get(index).map(fingerprint) == Some(*hash));
-    } else {
-      self.replay = Some(entries.iter().map(fingerprint).enumerate().collect());
+      let hash = Some(hasher.finish());
+      if *position == hashes.len() {
+        hashes.push(if first_page || seq.is_some() { hash } else { None });
+      }
+      let previous = &mut hashes[*position];
+      *position += 1;
+      if *previous != hash {
+        // A revised tool can return to its initial state and still needs processing.
+        *previous = None;
+        continue;
+      }
+      let event = muse_event_name(entry);
+      if seq.is_some() || matches!(event, "agent.status" | "message.tool" | "message.part")
+        || history_entry_role(entry) == "assistant" || muse_incremental_progress(event)
+      {
+        unchanged.insert(index);
+      }
     }
+    unchanged
   }
 }
 
@@ -9172,9 +9194,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   let mut previews = HashSet::new();
   let mut owners = Vec::new();
   let mut seen = HashMap::new();
-  if let Some(completion) = &mut poll.stream_completion {
-    completion.update_replay(&entries);
-  }
+  let replay = poll.stream_completion.as_mut().map(|c| c.replay_indices(&entries)).unwrap_or_default();
   for (index, entry) in entries.into_iter().enumerate() {
     let id = muse_field(entry, "message_id").or_else(|| muse_field(entry, "id"));
     if !muse_history_entry_matches(user, node, entry, true) {
@@ -9195,16 +9215,8 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     let event = muse_event_name(entry);
     let assistant = history_entry_role(entry) == "assistant";
     let tool_message = matches!(event, "message.part" | "message.tool");
-    if let Some(completion) = &poll.stream_completion {
-      let replayed = completion.seq.zip(entry.get("seq").and_then(Value::as_i64))
-        .map_or_else(
-          || completion.replay.as_ref().is_some_and(|page| page.contains_key(&index))
-            && (event == "agent.status" || tool_message || assistant || muse_incremental_progress(event)),
-          |(done, seq)| seq <= done,
-        );
-      if replayed {
-        continue;
-      }
+    if replay.contains(&index) {
+      continue;
     }
     let root = muse_root_event(
       &mut poll.root_agent_id, event, muse_agent_id(entry, payload), is_muse_subagent_event(entry, payload),
@@ -10420,6 +10432,12 @@ mod tests {
         assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 1);
         assert!(poll.confirmed());
       }
+      if seq.is_some() {
+        history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+          "event":"message.tool","seq":9,"payload":{"status":"running"}
+        }));
+        assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 1);
+      }
       history["messages"].as_array_mut().unwrap().push(serde_json::json!({
         "event":"agent.status","seq":seq.map(|n| n+2),"payload":{"count":1}
       }));
@@ -10439,19 +10457,22 @@ mod tests {
 
   #[test]
   fn media_replay_rechecks_in_place_tool_updates() {
-    let mut state = waiting_stream();
-    apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
-    record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
-    let mut poll = MuseMediaPoll::default();
-    let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
-    let mut history = serde_json::json!({"messages":[
-      {"role":"user","node_id":"n1"},
-      {"event":"message.assistant","content":[{"type":"tool_call","status":"completed"}]},
-      {"role":"assistant","video_path":"workspace/first.mp4"}
-    ]});
-    for (status, count) in [("completed", 1), ("running", 0), ("running", 0), ("completed", 1)] {
-      history["messages"][1]["content"][0]["status"] = serde_json::json!(status);
-      assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), count, "{status}");
+    for seq in [None, Some(10)] {
+      let mut state = waiting_stream();
+      apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+      record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+      state.root_event_seq = seq.map(|n| n + 1);
+      let mut poll = MuseMediaPoll::default();
+      let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"n1"},
+        {"event":"message.assistant","seq":seq,"content":[{"type":"tool_call","status":"completed"}]},
+        {"role":"assistant","video_path":"workspace/first.mp4"}
+      ]});
+      for (status, count) in [("completed", 1), ("running", 0), ("running", 0), ("completed", 1)] {
+        history["messages"][1]["content"][0]["status"] = serde_json::json!(status);
+        assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), count, "{status}");
+      }
     }
   }
 
