@@ -5000,6 +5000,9 @@ fn muse_stream_output(
   let terminal = muse_media_turn_complete(&state);
   if let Some((node, poll)) = media_resume {
     if terminal && !node.is_empty() && state.sent_node_id == node {
+      if state.root_agent_id.is_some() {
+        poll.root_agent_id = state.root_agent_id;
+      }
       poll.root_message_complete = true;
       poll.completion_owner = None;
       poll.active_after_completion = false;
@@ -9178,11 +9181,24 @@ impl MuseMediaPoll {
   }
 
   fn record_download(&mut self, item: &MuseMediaCandidate) {
-    self.downloaded.insert(item.dedup_key.clone());
-    if let Some(url) = &item.fallback_http_url {
-      self.downloaded.insert(format!("url:{url}"));
-    }
+    self.downloaded.extend(muse_download_keys(item));
   }
+}
+
+fn muse_download_keys(item: &MuseMediaCandidate) -> impl Iterator<Item = String> + '_ {
+  let url_key = |url: &String| {
+    let source = muse_source_identity(url);
+    if source.starts_with("workspace/") {
+      format!("daemon:{source}")
+    } else {
+      format!("url:{url}")
+    }
+  };
+  let primary = match &item.source {
+    MuseMediaSource::HttpUrl(url) => url_key(url),
+    _ => item.dedup_key.clone(),
+  };
+  std::iter::once(primary).chain(item.fallback_http_url.iter().map(url_key))
 }
 
 fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
@@ -9219,12 +9235,12 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     let event = muse_event_name(entry);
     let assistant = history_entry_role(entry) == "assistant";
     let tool_message = matches!(event, "message.part" | "message.tool");
-    if replay.contains(&index) {
-      continue;
-    }
     let root = muse_root_event(
       &mut poll.root_agent_id, event, muse_agent_id(entry, payload), is_muse_subagent_event(entry, payload),
     );
+    if replay.contains(&index) {
+      continue;
+    }
     if root && event == "agent.status" {
       let (code, count) = muse_agent_activity(payload);
       poll.activity_pending = muse_activity_pending(&code, count);
@@ -9275,14 +9291,19 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   // Nested media metadata can emit the same grant again as a standalone original.
   let fallbacks: HashSet<_> = originals.iter().filter_map(|item| item.fallback_http_url.clone()).collect();
   originals.retain(|item| !matches!(&item.source, MuseMediaSource::HttpUrl(url) if fallbacks.contains(url)));
+  // Current candidates precede deferred ones, so retries use the refreshed grant.
+  let mut pending = HashSet::new();
   originals.retain(|item| {
-    let known = poll.downloaded.contains(&item.dedup_key)
-      || item.fallback_http_url.as_ref().is_some_and(|url| poll.downloaded.contains(&format!("url:{url}")));
-    if known {
-      // A later snapshot can be the first to associate a grant with a daemon path.
-      poll.record_download(item);
+    let keys: Vec<_> = muse_download_keys(item).collect();
+    if keys.iter().any(|key| poll.downloaded.contains(key)) {
+      poll.downloaded.extend(keys);
+      return false;
     }
-    !known
+    if keys.iter().any(|key| pending.contains(key)) {
+      return false;
+    }
+    pending.extend(keys);
+    true
   });
   originals.truncate(10);
   poll.owners.retain(|key, _| originals.iter().any(|item| item.dedup_key == *key));
@@ -10423,6 +10444,29 @@ mod tests {
   }
 
   #[test]
+  fn media_poll_keeps_streamed_root_when_child_status_arrives_first() {
+    let mut state = waiting_stream();
+    apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+    record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+    let mut poll = MuseMediaPoll::default();
+    let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+    assert_eq!(poll.root_agent_id.as_deref(), Some("root-agent"));
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"n1"},
+      {"event":"delta.message_start","agent_id":"root-agent"},
+      {"role":"assistant","video_path":"workspace/early.mp4"}
+    ]});
+    assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 1);
+    history["messages"].as_array_mut().unwrap().extend([
+      serde_json::json!({"event":"agent.status","agent_id":"child","payload":{"activity_code":"idle"}}),
+      serde_json::json!({"event":"agent.status","agent_id":"root-agent","payload":{"activity_code":"waiting_for_subagents"}}),
+    ]);
+    assert!(media_download_candidates(&history, "n1", "video", &mut poll).is_empty());
+    history["messages"][4]["payload"]["activity_code"] = serde_json::json!("idle");
+    assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 1);
+  }
+
+  #[test]
   fn media_history_rechecks_newer_active_status() {
     let mut history = serde_json::json!({"messages":[
       {"role":"user","node_id":"target"},
@@ -10827,6 +10871,26 @@ mod tests {
       assert_eq!(items.len(), 1);
       assert!(matches!(&items[0].source, MuseMediaSource::HttpUrl(url) if url == original));
     }
+  }
+
+  #[test]
+  fn media_poll_keeps_refreshed_workspace_grants_for_pending_files_only() {
+    let snapshot = |grant: &str| serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","status":"completed","resources":[
+        {"type":"video","variants":{"original":format!("https://cdn.example.org/media/raw/workspace/a.mp4?media_grant={grant}")}},
+        {"type":"video","variants":{"original":format!("https://cdn.example.org/media/raw/workspace/b.mp4?media_grant={grant}")}}
+      ]}
+    ]});
+    let mut poll = MuseMediaPoll::default();
+    let first = media_download_candidates(&snapshot("old"), "target", "video", &mut poll);
+    assert_eq!(first.len(), 2);
+    poll.record_download(&first[0]);
+    let retry = media_download_candidates(&snapshot("new"), "target", "video", &mut poll);
+    assert_eq!(retry.len(), 1);
+    assert!(matches!(&retry[0].source, MuseMediaSource::HttpUrl(url) if url.ends_with("/b.mp4?media_grant=new")));
+    poll.record_download(&retry[0]);
+    assert!(media_download_candidates(&snapshot("later"), "target", "video", &mut poll).is_empty());
   }
 
   #[test]
