@@ -1413,10 +1413,6 @@ async fn poll_hark_reply(
       }
     }
 
-    if originals_only {
-      // An unrelated assistant reply may arrive while this conversation is being polled.
-      messages.retain(|id, _| Some(id.as_str()) == expected_response_id);
-    }
     let allow_unchanged = started_at.elapsed() >= Duration::from_secs(15);
     let guard = pre_texts
       .as_ref()
@@ -1432,6 +1428,7 @@ async fn poll_hark_reply(
       guard,
       expected_response_id,
       pre_poll_ok,
+      originals_only,
     ) {
       match outcome {
         HarkPollDecision::NeedsApproval(partial_text, approval) => {
@@ -1964,6 +1961,7 @@ fn evaluate_hark_poll_state(
     None,
     None,
     true,
+    false,
   )
 }
 
@@ -1977,11 +1975,23 @@ fn evaluate_hark_poll_state_inner(
   resume_guard: Option<(&HashMap<String, String>, &mut bool, bool)>,
   expected_response_id: Option<&str>,
   pre_poll_ok: bool,
+  originals_only: bool,
 ) -> Option<HarkPollDecision> {
-  let exp_order = if !pre_poll_ok {
+  let exp_order = if originals_only || !pre_poll_ok {
     expected_response_id
       .and_then(|exp| messages.get(exp))
       .map(|m| m.first_seen_order)
+  } else {
+    None
+  };
+  // Media follow-ups share the response turn, but the next user message starts a different one.
+  let next_turn = if originals_only {
+    exp_order.and_then(|start| {
+      messages.values()
+        .filter(|m| m.role.eq_ignore_ascii_case("user") && m.first_seen_order > start)
+        .map(|m| m.first_seen_order)
+        .min()
+    })
   } else {
     None
   };
@@ -1991,7 +2001,13 @@ fn evaluate_hark_poll_state_inner(
       if !m.role.eq_ignore_ascii_case("assistant") || before_ids.contains(&m.id) {
         return false;
       }
-      if !pre_poll_ok {
+      if next_turn.is_some_and(|end| m.first_seen_order >= end) {
+        return false;
+      }
+      if originals_only && pre_poll_ok && exp_order.is_none() {
+        return m.pending_approval.is_some() && m.id.starts_with("hark-approval-");
+      }
+      if originals_only || !pre_poll_ok {
         return expected_response_id.is_some_and(|exp| m.id == exp)
           || exp_order.is_some_and(|ord| m.first_seen_order > ord);
       }
@@ -2467,6 +2483,59 @@ pub async fn redeem_hark_desktop_code(
 mod tests {
   use super::*;
 
+  fn media_decision(
+    messages: &HashMap<String, HarkMsgState>,
+    before: &HashSet<String>,
+    pre_poll_ok: bool,
+  ) -> Option<HarkPollDecision> {
+    let hard = Instant::now() + Duration::from_secs(60);
+    let mut idle = hard;
+    evaluate_hark_poll_state_inner(
+      messages, before, &mut String::new(), &None, &mut idle, hard, None, Some("expected"), pre_poll_ok, true,
+    )
+  }
+
+  #[test]
+  fn media_poll_keeps_followup_patches_within_the_expected_turn() {
+    let mut messages = HashMap::new();
+    apply_hark_frame_val(&serde_json::json!({"type":"snapshot","messages":[
+      {"id":"old","role":"assistant","attachments":[{"id":"unrelated"}]}
+    ]}), &mut messages);
+    assert!(media_decision(&messages, &HashSet::new(), true).is_none());
+    apply_hark_frame_val(&serde_json::json!({"type":"snapshot","messages":[
+      {"id":"expected","role":"assistant","content":"done"},
+      {"id":"followup","role":"assistant"},
+      {"id":"next","role":"user"},
+      {"id":"other","role":"assistant","attachments":[{"id":"wrong-turn"}]}
+    ]}), &mut messages);
+    apply_hark_frame_val(&serde_json::json!({"type":"patches","patches":[
+      {"op":"message_update","id":"followup","fields":{"attachments":[{"id":"original"}]}}
+    ]}), &mut messages);
+    for pre_poll_ok in [true, false] {
+      let Some(HarkPollDecision::Complete(_, media)) = media_decision(&messages, &HashSet::new(), pre_poll_ok)
+      else { panic!("expected the completed turn") };
+      assert_eq!(media, vec![serde_json::json!({"id":"original"})]);
+    }
+  }
+
+  #[test]
+  fn media_poll_keeps_new_windows_and_asks_approvals() {
+    for field in ["windows", "asks"] {
+      let mut messages = HashMap::new();
+      apply_hark_frame_val(&serde_json::json!({"type":"snapshot","messages":[
+        {"id":"expected","role":"assistant","jobStatus":"running"}
+      ], (field):[{"userInputRequest":{"requestId":"confirm"}}]}), &mut messages);
+      let before = HashSet::from(["hark-approval-confirm".to_string()]);
+      assert!(media_decision(&messages, &before, true).is_none());
+      assert!(matches!(media_decision(&messages, &HashSet::new(), true),
+        Some(HarkPollDecision::NeedsApproval(_, req)) if req.approval_id == "confirm"));
+      messages.remove("expected");
+      assert!(media_decision(&messages, &HashSet::new(), false).is_none());
+      assert!(matches!(media_decision(&messages, &HashSet::new(), true),
+        Some(HarkPollDecision::NeedsApproval(_, _))));
+    }
+  }
+
   #[tokio::test]
   async fn media_request_rejects_preview_only_attachments() {
     let client = crate::platform::new_reqwest_client_builder().no_proxy().build().unwrap();
@@ -2792,6 +2861,7 @@ mod tests {
       None,
       Some("resp-new-1"),
       false,
+      false,
     );
     assert!(res_ignore_old.is_none());
 
@@ -2820,6 +2890,7 @@ mod tests {
       None,
       Some("resp-new-1"),
       false,
+      false,
     );
     assert!(matches!(res_match_exp, Some(HarkPollDecision::Complete(ref t, _)) if t == "本轮准确回复"));
 
@@ -2847,6 +2918,7 @@ mod tests {
       hard,
       None,
       Some("resp-new-1"),
+      false,
       false,
     );
     assert!(

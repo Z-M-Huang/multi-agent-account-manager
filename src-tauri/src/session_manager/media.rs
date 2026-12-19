@@ -376,7 +376,7 @@ impl Output {
     value
   }
 
-  fn cache(root: &Path, request: &str, kind: &str, bytes: &[u8]) -> Result<Self> {
+  fn cache(root: &Path, request: &str, kind: &str, bytes: &[u8], sha256: String) -> Result<Self> {
     if bytes.len() as u64 > muse::MUSE_MAX_LOCAL_STREAM_BYTES {
       return Err("too_large");
     }
@@ -394,7 +394,7 @@ impl Output {
       cache_name,
       mime: mime.into(),
       size: bytes.len() as u64,
-      sha256: sha256_hex_bytes(bytes),
+      sha256,
     })
   }
 }
@@ -462,9 +462,10 @@ impl Media {
     let app = self.app.as_ref().ok_or("account_unavailable")?;
     let cookie =
       self.manager.read_protocol_cookie_header_for_key(app, key).await.map_err(|_| "provider_auth_required")?;
-    let originals = if key.provider_id.is_muse() {
-      self.muse_originals(job, input, proxy.as_ref(), &cookie, checkpoint).await?
-    } else if key.provider_id.is_hark() {
+    if key.provider_id.is_muse() {
+      return self.muse_originals(job, input, proxy.as_ref(), &cookie, checkpoint, &root).await;
+    }
+    let originals = if key.provider_id.is_hark() {
       let reply =
         match crate::protocol_hark::send_media_request(proxy.as_ref(), &cookie, timezone.as_deref(), &input.prompt, checkpoint)
           .await
@@ -494,11 +495,31 @@ impl Media {
     originals: Vec<Result<Vec<u8>>>,
   ) -> Result<()> {
     let request = job.id.clone();
+    let mut previous: Vec<_> = job.files.iter().map(|file| file.sha256.clone()).collect();
+    let remaining = 10usize.saturating_sub(previous.len());
     let (files, failure) = tokio::task::spawn_blocking(move || {
       let mut files = Vec::new();
       let mut failure = None;
       for original in originals {
-        match original.and_then(|bytes| Output::cache(&root, &request, &kind, &bytes)) {
+        let bytes = match original {
+          Ok(bytes) => bytes,
+          Err(cause) => {
+            if cause == "original_missing" || failure.is_none() {
+              failure = Some(cause);
+            }
+            continue;
+          }
+        };
+        let sha256 = sha256_hex_bytes(&bytes);
+        // Match each previous output once so identical attachments in one response remain distinct.
+        if let Some(index) = previous.iter().position(|hash| hash == &sha256) {
+          previous.swap_remove(index);
+          continue;
+        }
+        if files.len() == remaining {
+          break;
+        }
+        match Output::cache(&root, &request, &kind, &bytes, sha256) {
           Ok(file) => files.push(file),
           Err(cause) => failure = Some(cause),
         }
@@ -507,7 +528,11 @@ impl Media {
     })
     .await
     .map_err(|_| "cache_write_failed")?;
-    job.files = files;
+    let partial = job.account.provider_id.is_muse() && !files.is_empty() && failure == Some("original_missing");
+    job.files.extend(files);
+    if partial {
+      job.update(&self.manager, "retrieving", None).await?;
+    }
     failure.map_or(Ok(()), Err)
   }
 
@@ -518,7 +543,8 @@ impl Media {
     proxy: Option<&Url>,
     cookie: &str,
     checkpoint: SubmissionCheckpoint<'_, bool>,
-  ) -> Result<Vec<Result<Vec<u8>>>> {
+    root: &Path,
+  ) -> Result<()> {
     let node = Uuid::new_v4().to_string();
     let params = muse::MuseStudioSendParams {
       account_uuid: job.account.uuid.clone(),
@@ -568,8 +594,9 @@ impl Media {
               m.bytes.ok_or(reason)
             })
             .collect();
-          if !outputs.contains(&Err("original_missing")) || attempt == 120 {
-            return Ok(outputs);
+          match self.cache_originals(job, root.into(), input.kind.clone(), outputs).await {
+            Err("original_missing") if attempt < 120 && job.files.len() < 10 => {}
+            result => return result,
           }
         }
         MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),

@@ -110,6 +110,47 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
+  let f = Fixture::start().await;
+  let first = b"\x89PNG\r\n\x1a\nfirst".to_vec();
+  let second = b"\x89PNG\r\n\x1a\nsecond".to_vec();
+  for failure in [Some("original_timeout"), Some("provider_auth_required"), None] {
+    let input = serde_json::from_value(prompt("muse", "image")).unwrap();
+    let (mut job, _) = f.media.reserve(&f.access, &input).await.unwrap();
+    job.update(&f.media.manager, "retrieving", None).await.unwrap();
+    let root = f.root.path();
+    for _ in 0..2 {
+      let partial = vec![Ok(first.clone()), Err("original_missing")];
+      let result = f.media.cache_originals(&mut job, root.into(), "image".into(), partial).await;
+      assert_eq!(result, Err("original_missing"));
+      assert_eq!(job.files.len(), 1);
+    }
+    let id = job.files[0].id.clone();
+    let pending = f.media.status(&f.access, &job.id).await.unwrap();
+    assert_eq!(pending["status"], "retrieving");
+    assert_eq!(pending["files"][0]["id"], id);
+    assert_eq!(pending["files"][0]["status"], "available");
+    if failure.is_none() {
+      let later = vec![Ok(second.clone()), Ok(first.clone()), Ok(first.clone())];
+      f.media.cache_originals(&mut job, root.into(), "image".into(), later).await.unwrap();
+      assert_eq!(job.files[1].sha256, sha256_hex_bytes(&second));
+      assert_ne!(job.files[2].id, id);
+    } else {
+      let missing = vec![Err("original_missing")];
+      let result = f.media.cache_originals(&mut job, root.into(), "image".into(), missing).await;
+      assert_eq!(result, Err("original_missing"));
+    }
+    job.update(&f.media.manager, "completed", failure).await.unwrap();
+    let status = f.media.status(&f.access, &job.id).await.unwrap();
+    assert_eq!(status["error"].as_str(), failure);
+    assert_eq!(status["files"].as_array().unwrap().len(), if failure.is_some() { 1 } else { 3 });
+    assert_eq!(status["files"][0]["id"], id);
+    let bytes = f.get(&format!("/v1/files/{id}/content")).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(bytes.as_ref(), first);
+  }
+}
+
+#[tokio::test]
 async fn upstream_token_adds_media_to_desktop_tools_without_a_gateway() {
   let f = Fixture::start().await;
   let targets = {
