@@ -2987,6 +2987,20 @@ fn extract_variants_from_media_obj(v: &Value, originals_only: bool) -> (Option<S
   (best_url, mime, path_hint)
 }
 
+fn muse_declares_preview(map: &serde_json::Map<String, Value>, url: &str) -> bool {
+  let matches = |variants: &Value| {
+    ["thumbnail", "preview"].iter().any(|key| {
+      variants.get(*key).and_then(Value::as_str).is_some_and(|v| v.trim() == url)
+    })
+  };
+  map.get("variants").is_some_and(matches) || ["media", "metadata"].iter().any(|key| {
+    let Some(value) = map.get(*key) else { return false };
+    let parsed = value.as_str().and_then(|_| parse_maybe_json_value(value));
+    let value = parsed.as_ref().unwrap_or(value);
+    value.get("variants").is_some_and(matches) || value.pointer("/media/variants").is_some_and(matches)
+  })
+}
+
 fn extract_variants_for_node(map: &serde_json::Map<String, Value>, originals_only: bool) -> (Option<String>, Option<String>, Option<String>) {
   if let Some(var) = map.get("variants") {
     if let Some(u) = non_empty_json_str(var.get("original"))
@@ -3361,8 +3375,9 @@ fn collect_muse_media_recursive(
         (daemon, None)
       } else if originals_only {
         (url_field.filter(|u| {
-          u.starts_with("data:") || is_muse_daemon_ref_str(u)
-            || (u.starts_with("https://") && u.contains("media_grant="))
+          (u.starts_with("data:") || is_muse_daemon_ref_str(u)
+            || (u.starts_with("https://") && u.contains("media_grant=")))
+            && !muse_declares_preview(map, u)
         }), path_field)
       } else {
         (url_field, path_field)
@@ -7803,12 +7818,19 @@ pub(crate) async fn sync_studio_muse_request_result(
   ).await
 }
 
-fn media_turn_originals(history: &Value, node: &str, kind: &str) -> Vec<MuseMediaCandidate> {
+#[derive(Default)]
+pub(crate) struct MuseMediaPoll {
+  pub confirmed: bool,
+  downloaded: HashSet<String>,
+}
+
+fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
   let Some((user, entries)) = muse_history_turn_window(history, node) else {
     return Vec::new();
   };
   let mut candidates = Vec::new();
   let mut seen = HashMap::new();
+  let mut terminal = false;
   for entry in entries {
     if muse_origin(entry).is_some_and(|id| id != node)
       || muse_field(entry, "reply_to_message_id").is_some_and(|parent| {
@@ -7817,8 +7839,18 @@ fn media_turn_originals(history: &Value, node: &str, kind: &str) -> Vec<MuseMedi
     {
       continue;
     }
+    let payload = entry.get("payload").unwrap_or(entry);
+    let event = muse_event_name(entry);
+    if !is_muse_subagent_event(entry, payload)
+      && (history_entry_role(entry) == "assistant" || event == "delta.message_done")
+    {
+      terminal = !muse_message_done_has_pending_work(payload)
+        && (matches!(muse_field(entry, "status"), Some("completed" | "done" | "finished"))
+          || matches!(muse_field(entry, "stop_reason").or_else(|| muse_field(entry, "finish_reason")), Some("end_turn" | "stop")));
+    }
     collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
   }
+  poll.confirmed |= terminal;
   let mut originals = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
   originals.retain_mut(|item| {
     item.fallback_http_url = item.fallback_http_url.take().filter(|u| u.starts_with("https://"));
@@ -7832,15 +7864,17 @@ fn media_turn_originals(history: &Value, node: &str, kind: &str) -> Vec<MuseMedi
   let fallbacks: HashSet<_> = originals.iter().filter_map(|item| item.fallback_http_url.clone()).collect();
   originals.retain(|item| !matches!(&item.source, MuseMediaSource::HttpUrl(url) if fallbacks.contains(url)));
   originals.truncate(10);
+  originals.retain(|item| !poll.downloaded.contains(&item.dedup_key));
   originals
 }
 
 #[cfg(desktop)]
 pub(crate) async fn read_media_turn(
   proxy_url: Option<&url::Url>, cookie_header: &str, session: &str, node: &str, kind: &str,
+  poll: &mut MuseMediaPoll,
 ) -> MuseStudioOutcome {
   sync_studio_inner(
-    proxy_url, cookie_header, session, node, false, MUSE_MAX_LOCAL_STREAM_BYTES as usize, Some(kind),
+    proxy_url, cookie_header, session, node, false, MUSE_MAX_LOCAL_STREAM_BYTES as usize, Some((kind, poll)),
   ).await
 }
 
@@ -7851,7 +7885,7 @@ async fn sync_studio_inner(
   request_node_id: &str,
   allow_thumbnail_fallback: bool,
   max_media_bytes: usize,
-  original_kind: Option<&str>,
+  mut original: Option<(&str, &mut MuseMediaPoll)>,
 ) -> MuseStudioOutcome {
   if cookie_header.trim().is_empty() {
     return MuseStudioOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -7908,19 +7942,20 @@ async fn sync_studio_inner(
     }
     Ok((st, val)) if (200..300).contains(&st) => {
       let has_user_entry = muse_history_turn_window(&val, clean_nid).is_some();
-      let (mut text, cands) = if let Some(kind) = original_kind {
-        (String::new(), media_turn_originals(&val, clean_nid, kind))
+      let (mut text, cands) = if let Some((kind, poll)) = original.as_mut() {
+        (String::new(), media_turn_snapshot(&val, clean_nid, kind, poll))
       } else {
         collect_studio_history_candidates_and_text(&val, clean_nid)
       };
       let mut filtered_cands = filter_out_muse_uploaded_candidates(cands, &HashSet::new());
-      if original_kind.is_none() && text.trim().is_empty() && filtered_cands.is_empty() && !has_user_entry {
+      if original.is_none() && text.trim().is_empty() && filtered_cands.is_empty() && !has_user_entry {
         let (fallback_text, fallback_cands) =
           collect_studio_latest_turn_candidates_and_text(&val);
         text = fallback_text;
         filtered_cands = filter_out_muse_uploaded_candidates(fallback_cands, &HashSet::new());
       }
-      if !text.trim().is_empty() || !filtered_cands.is_empty() {
+      let cached = original.as_ref().is_some_and(|(_, poll)| has_user_entry && poll.confirmed && !poll.downloaded.is_empty());
+      if !text.trim().is_empty() || !filtered_cands.is_empty() || cached {
         let media = collect_studio_media_items(
           &mut conn,
           proxy_url,
@@ -7930,6 +7965,13 @@ async fn sync_studio_inner(
           max_media_bytes,
         )
         .await;
+        if let Some((_, poll)) = original {
+          for (candidate, item) in filtered_cands.iter().zip(&media) {
+            if item.bytes.is_some() {
+              poll.downloaded.insert(candidate.dedup_key.clone());
+            }
+          }
+        }
         MuseStudioOutcome::Completed {
           session_id: clean_sid.to_string(),
           request_node_id: clean_nid.to_string(),
@@ -8586,6 +8628,60 @@ mod tests {
     assert_eq!(decode_studio_inline(payload, 3), Err("too_large"));
     assert_eq!(decode_studio_inline("YQ==", 0), Err("too_large"));
     assert_eq!(decode_studio_inline("?", 4), Err("original_missing"));
+  }
+
+  fn media_turn_originals(history: &Value, node: &str, kind: &str) -> Vec<MuseMediaCandidate> {
+    media_turn_snapshot(history, node, kind, &mut MuseMediaPoll::default())
+  }
+
+  #[test]
+  fn unconfirmed_media_turn_waits_for_correlated_completion() {
+    let mut poll = MuseMediaPoll::default();
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","video_path":"workspace/first.mp4"},
+      {"role":"assistant","reply_to_message_id":"other","status":"completed"},
+      {"role":"assistant","stream_lane":"subagent","status":"completed"},
+      {"event":"delta.message_done","payload":{"stop_reason":"tool_use"}}
+    ]});
+    let first = media_turn_snapshot(&history, "target", "video", &mut poll);
+    assert_eq!(first.len(), 1);
+    assert!(!poll.confirmed);
+    poll.downloaded.insert(first[0].dedup_key.clone());
+    assert!(media_turn_snapshot(&history, "target", "video", &mut poll).is_empty());
+    assert!(!poll.confirmed);
+    history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+      "role":"assistant","status":"completed","video_path":"workspace/second.mp4",
+      "placeholders":[{"status":"generating"}]
+    }));
+    let later = media_turn_snapshot(&history, "target", "video", &mut poll);
+    assert_eq!(later.len(), 1);
+    assert!(matches!(&later[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/second.mp4"));
+    assert!(!poll.confirmed);
+    poll.downloaded.insert(later[0].dedup_key.clone());
+    history["messages"][5]["placeholders"] = serde_json::json!([]);
+    assert!(media_turn_snapshot(&history, "target", "video", &mut poll).is_empty());
+    assert!(poll.confirmed);
+  }
+
+  #[test]
+  fn media_turn_rejects_granted_previews_until_original_arrives() {
+    let preview = "https://cdn.example.org/thumb.png?media_grant=preview";
+    let original = "https://cdn.example.org/full.png?media_grant=original";
+    for resource in [
+      serde_json::json!({"type":"image","url":preview,"variants":{"thumbnail":preview}}),
+      serde_json::json!({"type":"image","image_url":preview,"metadata":{"media":{"variants":{"preview":preview}}}}),
+    ] {
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"role":"assistant","resources":[resource]}
+      ]});
+      assert!(media_turn_originals(&history, "target", "image").is_empty());
+      history["messages"][1]["resources"][0]["variants"]["original"] = serde_json::json!(original);
+      let items = media_turn_originals(&history, "target", "image");
+      assert_eq!(items.len(), 1);
+      assert!(matches!(&items[0].source, MuseMediaSource::HttpUrl(url) if url == original));
+    }
   }
 
   #[test]

@@ -536,6 +536,22 @@ impl Media {
     failure.map_or(Ok(()), Err)
   }
 
+  async fn cache_muse_snapshot(
+    &self,
+    job: &mut Receipt,
+    root: &Path,
+    kind: &str,
+    outputs: Vec<Result<Vec<u8>>>,
+    confirmed: bool,
+  ) -> Result<bool> {
+    let previous = job.files.len();
+    self.cache_originals(job, root.into(), kind.into(), outputs).await?;
+    if !confirmed && job.files.len() > previous {
+      job.update(&self.manager, "retrieving", None).await?;
+    }
+    Ok(confirmed)
+  }
+
   async fn muse_originals(
     &self,
     job: &mut Receipt,
@@ -562,8 +578,10 @@ impl Media {
       expected_media_kind: Some(input.kind.clone()),
     };
     let outcome = muse::submit_media_turn(params, checkpoint).await;
+    let mut poll = muse::MuseMediaPoll::default();
     let session = match outcome {
       MuseStudioOutcome::Completed { session_id, .. } => {
+        poll.confirmed = true;
         job.update(&self.manager, "retrieving", None).await?;
         session_id
       }
@@ -578,7 +596,7 @@ impl Media {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
     for attempt in 1..=120 {
       let outcome =
-        tokio::time::timeout_at(deadline, muse::read_media_turn(proxy, cookie, &session, &node, &input.kind))
+        tokio::time::timeout_at(deadline, muse::read_media_turn(proxy, cookie, &session, &node, &input.kind, &mut poll))
           .await
           .map_err(|_| "original_timeout")?;
       match outcome {
@@ -594,9 +612,11 @@ impl Media {
               m.bytes.ok_or(reason)
             })
             .collect();
-          match self.cache_originals(job, root.into(), input.kind.clone(), outputs).await {
+          match self.cache_muse_snapshot(job, root, &input.kind, outputs, poll.confirmed).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
             Err("original_missing") if attempt < 120 && job.files.len() < 10 => {}
-            result => return result,
+            Err(cause) => return Err(cause),
           }
         }
         MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),

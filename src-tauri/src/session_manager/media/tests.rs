@@ -190,6 +190,13 @@ async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
     let (mut job, _) = f.media.reserve(&f.access, &input).await.unwrap();
     job.update(&f.media.manager, "retrieving", None).await.unwrap();
     let root = f.root.path();
+    if failure.is_none() {
+      let done = f.media.cache_muse_snapshot(&mut job, root, "image", vec![Ok(first.clone())], false).await.unwrap();
+      assert!(!done);
+      let stored = f.media.status(&f.access, &job.id).await.unwrap();
+      assert_eq!(stored["status"], "retrieving");
+      assert_eq!(stored["files"][0]["id"], job.files[0].id);
+    }
     for _ in 0..2 {
       let partial = vec![Ok(first.clone()), Err("original_missing")];
       let result = f.media.cache_originals(&mut job, root.into(), "image".into(), partial).await;
@@ -203,7 +210,7 @@ async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
     assert_eq!(pending["files"][0]["status"], "available");
     if failure.is_none() {
       let later = vec![Ok(second.clone()), Ok(first.clone()), Ok(first.clone())];
-      f.media.cache_originals(&mut job, root.into(), "image".into(), later).await.unwrap();
+      assert!(f.media.cache_muse_snapshot(&mut job, root, "image", later, true).await.unwrap());
       assert_eq!(job.files[1].sha256, sha256_hex_bytes(&second));
       assert_ne!(job.files[2].id, id);
     } else {
