@@ -4957,7 +4957,7 @@ struct MuseStreamState {
   had_progress_event: bool,
   baseline_other_approval_ids: HashSet<String>,
   baseline_history_seq: Option<i64>,
-  root_event_seq: Option<i64>,
+  media_completion: Option<MuseCompletion>,
   saw_unmatched_approval_signal: bool,
   post_deny_resume: bool,
 }
@@ -4985,6 +4985,9 @@ fn record_muse_progress(
 }
 
 fn record_muse_root_completion(state: &mut MuseStreamState, payload: &Value) {
+  if let Some(media) = &mut state.media_completion {
+    media.active_after_completion = false;
+  }
   state.saw_message_done = true;
   state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
   state.root_message_complete = !muse_message_done_has_pending_work(payload);
@@ -5007,7 +5010,7 @@ fn muse_stream_output(
       poll.completion_owner = None;
       poll.active_after_completion = false;
       poll.activity_pending = false;
-      poll.stream_completion = Some(MuseCompletion { seq: state.root_event_seq, replay: None });
+      poll.stream_completion = state.media_completion;
     }
   }
   let outcome = if require_terminal && !terminal {
@@ -5238,6 +5241,9 @@ fn muse_agent_activity(payload: &Value) -> (String, u64) {
 
 fn apply_root_agent_status_update(state: &mut MuseStreamState, payload: &Value) -> String {
   let (code, count) = muse_agent_activity(payload);
+  if let Some(media) = &mut state.media_completion {
+    media.active_after_completion = state.root_message_complete && is_muse_active_activity(&code);
+  }
   state.active_subagent_count = count;
   state.last_activity_code = code.clone();
   code
@@ -5249,6 +5255,7 @@ fn muse_activity_pending(code: &str, count: u64) -> bool {
 
 fn muse_media_turn_complete(state: &MuseStreamState) -> bool {
   state.root_message_complete && !muse_activity_pending(&state.last_activity_code, state.active_subagent_count)
+    && !state.media_completion.as_ref().is_some_and(|media| media.active_after_completion)
 }
 
 pub struct MuseInlineAutoApprove<'a> {
@@ -5416,8 +5423,10 @@ async fn process_muse_event_line(
     record_muse_event_message_id(&ev, payload, &mut state.seen_message_ids);
   }
   let root = muse_root_event(&mut state.root_agent_id, ev_name, ev_agent_id_opt, is_subagent);
-  if root && matches!(ev_name, "delta.message_done" | "message.assistant" | "agent.status") {
-    state.root_event_seq = ev.get("seq").and_then(Value::as_i64).or(state.root_event_seq);
+  if root {
+    if let Some(media) = &mut state.media_completion {
+      media.observe(&ev);
+    }
   }
   match ev_name {
     "message.user" => None,
@@ -6293,7 +6302,7 @@ async fn stream_muse_reply_core_ext(
     had_progress_event: false,
     baseline_other_approval_ids,
     baseline_history_seq,
-    root_event_seq: None,
+    media_completion: media_resume.is_some().then(MuseCompletion::default),
     saw_unmatched_approval_signal: false,
     post_deny_resume,
   };
@@ -8156,7 +8165,7 @@ pub async fn sync_session_reply_or_approval(
     had_progress_event: false,
     baseline_other_approval_ids: HashSet::new(),
     baseline_history_seq: None,
-    root_event_seq: None,
+    media_completion: None,
     saw_unmatched_approval_signal: false,
     post_deny_resume: false,
   };
@@ -9100,16 +9109,34 @@ pub(crate) async fn sync_studio_muse_request_result(
   ).await
 }
 
+#[derive(Default)]
 struct MuseCompletion {
+  active_after_completion: bool,
   seq: Option<i64>,
-  replay: Option<HashMap<Option<i64>, Vec<u64>>>,
+  replay: HashMap<Option<i64>, Vec<u64>>,
 }
 
 impl MuseCompletion {
-  fn replay_indices(&mut self, entries: &[&Value]) -> HashSet<usize> {
+  fn fingerprint(entry: &Value) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let first_page = self.replay.is_none();
-    let replay = self.replay.get_or_insert_with(HashMap::new);
+    let mut hasher = DefaultHasher::new();
+    entry.hash(&mut hasher);
+    hasher.finish()
+  }
+
+  fn observe(&mut self, entry: &Value) {
+    let event = muse_event_name(entry);
+    if matches!(event, "delta.message_done" | "message.assistant" | "agent.status") {
+      self.seq = entry.get("seq").and_then(Value::as_i64).or(self.seq);
+    }
+    if matches!(event, "agent.status" | "message.tool" | "message.part")
+      || history_entry_role(entry) == "assistant" || muse_incremental_progress(event)
+    {
+      self.replay.entry(None).or_default().push(Self::fingerprint(entry));
+    }
+  }
+
+  fn replay_indices(&mut self, entries: &[&Value]) -> HashSet<usize> {
     let mut matched: HashMap<Option<i64>, Vec<u64>> = HashMap::new();
     let mut unchanged = HashSet::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -9117,26 +9144,19 @@ impl MuseCompletion {
       if seq.zip(self.seq).is_some_and(|(seq, done)| seq > done) {
         continue;
       }
-      let mut hasher = DefaultHasher::new();
-      entry.hash(&mut hasher);
-      let hash = hasher.finish();
+      let hash = Self::fingerprint(entry);
       // Consume each previous occurrence once, so insertions can shift old events without hiding new duplicates.
       let retained = matched.entry(seq).or_default();
-      if let Some(previous) = replay.get_mut(&seq) {
+      if let Some(previous) = self.replay.get_mut(&seq) {
         let Some(position) = previous.iter().position(|&old| old == hash) else { continue };
         previous.swap_remove(position);
-      } else if !first_page && seq.is_none() {
+      } else if seq.is_none() {
         continue;
       }
       retained.push(hash);
-      let event = muse_event_name(entry);
-      if seq.is_some() || matches!(event, "agent.status" | "message.tool" | "message.part")
-        || history_entry_role(entry) == "assistant" || muse_incremental_progress(event)
-      {
-        unchanged.insert(index);
-      }
+      unchanged.insert(index);
     }
-    replay.extend(matched);
+    self.replay.extend(matched);
     unchanged
   }
 }
@@ -9805,7 +9825,7 @@ mod tests {
       had_progress_event: false,
       baseline_other_approval_ids: HashSet::new(),
       baseline_history_seq: None,
-      root_event_seq: None,
+      media_completion: Some(MuseCompletion::default()),
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
     }
@@ -10083,7 +10103,7 @@ mod tests {
       had_progress_event: false,
       baseline_other_approval_ids: HashSet::new(),
       baseline_history_seq: None,
-      root_event_seq: None,
+      media_completion: Some(MuseCompletion::default()),
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
     };
@@ -10444,8 +10464,48 @@ mod tests {
   }
 
   #[test]
+  fn media_stream_rechecks_activity_after_terminal_event() {
+    let mut state = waiting_stream();
+    let working = serde_json::json!({"activity_code":"working","count":0});
+    let done = serde_json::json!({"stop_reason":"end_turn"});
+    apply_root_agent_status_update(&mut state, &working);
+    record_muse_root_completion(&mut state, &done);
+    assert!(muse_media_turn_complete(&state));
+    apply_root_agent_status_update(&mut state, &working);
+    assert!(!muse_media_turn_complete(&state));
+    apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+    assert!(muse_media_turn_complete(&state));
+    apply_root_agent_status_update(&mut state, &working);
+    let mut poll = MuseMediaPoll::default();
+    let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+    assert!(!poll.confirmed());
+    assert!(poll.stream_completion.is_none());
+  }
+
+  #[test]
+  fn media_stream_rechecks_unseen_first_poll_work() {
+    let mut state = waiting_stream();
+    apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+    record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+    let mut poll = MuseMediaPoll::default();
+    let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"n1"},
+      {"role":"assistant","video_path":"workspace/early.mp4"},
+      {"event":"message.tool","payload":{"content":[{"type":"tool_call","status":"running"}]}}
+    ]});
+    assert!(media_download_candidates(&history, "n1", "video", &mut poll).is_empty());
+    history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+      "event":"delta.message_done","payload":{"stop_reason":"end_turn","video_path":"workspace/late.mp4"}
+    }));
+    assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 2);
+  }
+
+  #[test]
   fn media_poll_keeps_streamed_root_when_child_status_arrives_first() {
     let mut state = waiting_stream();
+    let media = state.media_completion.as_mut().unwrap();
+    media.observe(&serde_json::json!({"event":"delta.message_start","agent_id":"root-agent"}));
     apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
     record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
     let mut poll = MuseMediaPoll::default();
@@ -10506,11 +10566,13 @@ mod tests {
   #[test]
   fn media_history_rechecks_shifted_replay_entries() {
     let mut state = waiting_stream();
+    let start = serde_json::json!({"event":"delta.message_start"});
+    let media = state.media_completion.as_mut().unwrap();
+    media.observe(&start);
     apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
     record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
     let mut poll = MuseMediaPoll::default();
     let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
-    let start = serde_json::json!({"event":"delta.message_start"});
     let mut history = serde_json::json!({"messages":[
       {"role":"user","node_id":"n1"}, start,
       {"role":"assistant","video_path":"workspace/final.mp4"}
@@ -10526,10 +10588,13 @@ mod tests {
   fn media_history_replays_attachments_without_undoing_stream_completion() {
     for seq in [None, Some(10)] {
       let mut state = waiting_stream();
+      let media = state.media_completion.as_mut().unwrap();
+      media.observe(&serde_json::json!({"event":"delta.message_start","seq":seq}));
+      media.observe(&serde_json::json!({"event":"agent.status","seq":seq,"payload":{"activity_code":"waiting_for_subagents"}}));
       apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
       record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
       let mut poll = MuseMediaPoll::default();
-      state.root_event_seq = seq.map(|n| n+1);
+      state.media_completion.as_mut().unwrap().seq = seq.map(|n| n+1);
       let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
       let mut history = serde_json::json!({"messages":[
         {"role":"user","node_id":"n1"},
@@ -10570,7 +10635,7 @@ mod tests {
       let mut state = waiting_stream();
       apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
       record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
-      state.root_event_seq = seq.map(|n| n + 1);
+      state.media_completion.as_mut().unwrap().seq = seq.map(|n| n + 1);
       let mut poll = MuseMediaPoll::default();
       let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
       let mut history = serde_json::json!({"messages":[
@@ -10594,6 +10659,8 @@ mod tests {
       serde_json::json!({"role":"assistant","content":content}),
     ] {
       let mut state = waiting_stream();
+      let media = state.media_completion.as_mut().unwrap();
+      media.observe(&running);
       apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
       record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
       let mut poll = MuseMediaPoll::default();
