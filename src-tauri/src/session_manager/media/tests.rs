@@ -181,7 +181,7 @@ async fn supported_image_originals_keep_their_type_and_bytes() {
 }
 
 #[tokio::test]
-async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
+async fn muse_partial_originals_survive_failed_polls_and_identical_later_outputs() {
   let f = Fixture::start().await;
   let first = b"\x89PNG\r\n\x1a\nfirst".to_vec();
   let second = b"\x89PNG\r\n\x1a\nsecond".to_vec();
@@ -198,7 +198,10 @@ async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
       assert_eq!(stored["files"][0]["id"], job.files[0].id);
     }
     for _ in 0..2 {
-      let partial = vec![Ok(first.clone()), Err("original_missing")];
+      let mut partial = vec![Err("original_missing")];
+      if job.files.is_empty() {
+        partial.insert(0, Ok(first.clone()));
+      }
       let result = f.media.cache_originals(&mut job, root.into(), "image".into(), partial).await;
       assert_eq!(result, Err("original_missing"));
       assert_eq!(job.files.len(), 1);
@@ -209,9 +212,11 @@ async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
     assert_eq!(pending["files"][0]["id"], id);
     assert_eq!(pending["files"][0]["status"], "available");
     if failure.is_none() {
-      let later = vec![Ok(second.clone()), Ok(first.clone()), Ok(first.clone())];
+      let later = vec![Ok(second.clone()), Ok(first.clone())];
       assert!(f.media.cache_muse_snapshot(&mut job, root, "image", later, true).await.unwrap());
+      assert_eq!(job.files.len(), 3);
       assert_eq!(job.files[1].sha256, sha256_hex_bytes(&second));
+      assert_eq!(job.files[2].sha256, job.files[0].sha256);
       assert_ne!(job.files[2].id, id);
     } else {
       let missing = vec![Err("original_missing")];
@@ -223,6 +228,10 @@ async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
     assert_eq!(status["error"].as_str(), failure);
     assert_eq!(status["files"].as_array().unwrap().len(), if failure.is_some() { 1 } else { 3 });
     assert_eq!(status["files"][0]["id"], id);
+    if failure.is_none() {
+      let copy = f.get(&format!("/v1/files/{}/content", job.files[2].id)).send().await.unwrap();
+      assert_eq!(copy.bytes().await.unwrap().as_ref(), first);
+    }
     let bytes = f.get(&format!("/v1/files/{id}/content")).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(bytes.as_ref(), first);
   }

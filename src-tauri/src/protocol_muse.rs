@@ -7822,10 +7822,16 @@ pub(crate) async fn sync_studio_muse_request_result(
 pub(crate) struct MuseMediaPoll {
   pub confirmed: bool,
   downloaded: HashSet<String>,
+  history_limit: Option<usize>,
 }
 
 fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
   let Some((user, entries)) = muse_history_turn_window(history, node) else {
+    // Widen the next poll only for a full page, never substitute the latest turn.
+    let limit = poll.history_limit.unwrap_or(60);
+    if muse_history_entries_sorted(history).len() >= limit {
+      poll.history_limit = Some((limit * 2).min(960));
+    }
     return Vec::new();
   };
   let mut candidates = Vec::new();
@@ -7932,7 +7938,8 @@ async fn sync_studio_inner(
     };
   }
 
-  let hist_path = muse_history_path_with_limit(Some(clean_sid), 60);
+  let limit = original.as_ref().and_then(|(_, poll)| poll.history_limit).unwrap_or(60);
+  let hist_path = muse_history_path_with_limit(Some(clean_sid), limit);
   match conn
     .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
     .await
@@ -8632,6 +8639,29 @@ mod tests {
 
   fn media_turn_originals(history: &Value, node: &str, kind: &str) -> Vec<MuseMediaCandidate> {
     media_turn_snapshot(history, node, kind, &mut MuseMediaPoll::default())
+  }
+
+  #[test]
+  fn media_poll_expands_full_history_without_following_another_turn() {
+    let mut poll = MuseMediaPoll::default();
+    let mut entries = vec![serde_json::json!({"role":"user","node_id":"target"})];
+    entries.extend((0..120).map(|_| serde_json::json!({"role":"tool"})));
+    entries.extend([
+      serde_json::json!({"role":"assistant","video_path":"workspace/target.mp4"}),
+      serde_json::json!({"role":"user","node_id":"other"}),
+      serde_json::json!({"role":"assistant","video_path":"workspace/other.mp4"}),
+    ]);
+    for limit in [60, 120] {
+      let page = serde_json::json!({"messages":&entries[entries.len()-limit..]});
+      assert!(media_turn_snapshot(&page, "target", "video", &mut poll).is_empty());
+      assert_eq!(poll.history_limit, Some(limit * 2));
+    }
+    let full = serde_json::json!({"messages":entries});
+    let files = media_turn_snapshot(&full, "target", "video", &mut poll);
+    assert_eq!(files.len(), 1);
+    assert!(matches!(&files[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/target.mp4"));
+    assert!(media_turn_snapshot(&full, "missing", "video", &mut poll).is_empty());
+    assert_eq!(poll.history_limit, Some(240));
   }
 
   #[test]

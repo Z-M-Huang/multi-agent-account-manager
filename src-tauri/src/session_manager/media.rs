@@ -495,8 +495,7 @@ impl Media {
     originals: Vec<Result<Vec<u8>>>,
   ) -> Result<()> {
     let request = job.id.clone();
-    let mut previous: Vec<_> = job.files.iter().map(|file| file.sha256.clone()).collect();
-    let remaining = 10usize.saturating_sub(previous.len());
+    let remaining = 10usize.saturating_sub(job.files.len());
     let (files, failure) = tokio::task::spawn_blocking(move || {
       let mut files = Vec::new();
       let mut failure = None;
@@ -510,16 +509,10 @@ impl Media {
             continue;
           }
         };
-        let sha256 = sha256_hex_bytes(&bytes);
-        // Match each previous output once so identical attachments in one response remain distinct.
-        if let Some(index) = previous.iter().position(|hash| hash == &sha256) {
-          previous.swap_remove(index);
-          continue;
-        }
         if files.len() == remaining {
           break;
         }
-        match Output::cache(&root, &request, &kind, &bytes, sha256) {
+        match Output::cache(&root, &request, &kind, &bytes, sha256_hex_bytes(&bytes)) {
           Ok(file) => files.push(file),
           Err(cause) => failure = Some(cause),
         }
