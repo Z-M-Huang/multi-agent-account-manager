@@ -226,38 +226,23 @@ async fn muse_partial_originals_survive_failed_polls_and_identical_later_outputs
     let (mut job, _) = f.media.reserve(&f.access, &input).await.unwrap();
     job.update(&f.media.manager, "retrieving", None).await.unwrap();
     let root = f.root.path();
-    if failure.is_none() {
-      let done = f.media.cache_muse_snapshot(&mut job, root, "image", vec![Ok(first.clone())], false).await.unwrap();
-      assert!(!done);
-      let stored = f.media.status(&f.access, &job.id).await.unwrap();
-      assert_eq!(stored["status"], "retrieving");
-      assert_eq!(stored["files"][0]["id"], job.files[0].id);
-    }
-    for _ in 0..2 {
-      let mut partial = vec![Err("original_missing")];
-      if job.files.is_empty() {
-        partial.insert(0, Ok(first.clone()));
-      }
+    for partial in [vec![Ok(first.clone()), Err("original_missing")], vec![Err("original_missing")]] {
       let result = f.media.cache_originals(&mut job, root.into(), "image".into(), partial).await;
       assert_eq!(result, Err("original_missing"));
       assert_eq!(job.files.len(), 1);
+      let pending = f.media.status(&f.access, &job.id).await.unwrap();
+      assert_eq!(pending["status"], "retrieving");
+      assert_eq!(pending["files"][0]["id"], job.files[0].id);
+      assert_eq!(pending["files"][0]["status"], "available");
     }
     let id = job.files[0].id.clone();
-    let pending = f.media.status(&f.access, &job.id).await.unwrap();
-    assert_eq!(pending["status"], "retrieving");
-    assert_eq!(pending["files"][0]["id"], id);
-    assert_eq!(pending["files"][0]["status"], "available");
     if failure.is_none() {
       let later = vec![Ok(second.clone()), Ok(first.clone())];
-      assert!(f.media.cache_muse_snapshot(&mut job, root, "image", later, true).await.unwrap());
+      f.media.cache_originals(&mut job, root.into(), "image".into(), later).await.unwrap();
       assert_eq!(job.files.len(), 3);
       assert_eq!(job.files[1].sha256, sha256_hex_bytes(&second));
       assert_eq!(job.files[2].sha256, job.files[0].sha256);
       assert_ne!(job.files[2].id, id);
-    } else {
-      let missing = vec![Err("original_missing")];
-      let result = f.media.cache_originals(&mut job, root.into(), "image".into(), missing).await;
-      assert_eq!(result, Err("original_missing"));
     }
     job.update(&f.media.manager, "completed", failure).await.unwrap();
     let status = f.media.status(&f.access, &job.id).await.unwrap();

@@ -376,7 +376,7 @@ impl Output {
     value
   }
 
-  fn cache(root: &Path, request: &str, kind: &str, bytes: &[u8], sha256: String) -> Result<Self> {
+  fn cache(root: &Path, request: &str, kind: &str, bytes: &[u8]) -> Result<Self> {
     if bytes.len() as u64 > muse::MUSE_MAX_LOCAL_STREAM_BYTES {
       return Err("too_large");
     }
@@ -394,7 +394,7 @@ impl Output {
       cache_name,
       mime: mime.into(),
       size: bytes.len() as u64,
-      sha256,
+      sha256: sha256_hex_bytes(bytes),
     })
   }
 }
@@ -511,7 +511,7 @@ impl Media {
         if files.len() == remaining {
           break;
         }
-        match Output::cache(&root, &request, &kind, &bytes, sha256_hex_bytes(&bytes)) {
+        match Output::cache(&root, &request, &kind, &bytes) {
           Ok(file) => files.push(file),
           Err(cause) => failure = Some(cause),
         }
@@ -545,22 +545,6 @@ impl Media {
       self.cache_originals(job, root.into(), kind.into(), outputs).await?;
     }
     Err("original_timeout")
-  }
-
-  async fn cache_muse_snapshot(
-    &self,
-    job: &mut Receipt,
-    root: &Path,
-    kind: &str,
-    outputs: Vec<Result<Vec<u8>>>,
-    confirmed: bool,
-  ) -> Result<bool> {
-    let previous = job.files.len();
-    self.cache_originals(job, root.into(), kind.into(), outputs).await?;
-    if !confirmed && job.files.len() > previous {
-      job.update(&self.manager, "retrieving", None).await?;
-    }
-    Ok(confirmed)
   }
 
   async fn resume_muse_approval(
@@ -662,11 +646,9 @@ impl Media {
               m.bytes.ok_or(reason)
             })
             .collect();
-          match self.cache_muse_snapshot(job, root, &input.kind, outputs, poll.confirmed()).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
+          match self.cache_originals(job, root.into(), input.kind.clone(), outputs).await {
             Err("original_missing") if attempt < 120 && job.files.len() < 10 => {}
-            Err(cause) => return Err(cause),
+            result => return result,
           }
         }
         MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
