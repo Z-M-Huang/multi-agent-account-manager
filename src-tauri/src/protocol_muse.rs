@@ -4998,7 +4998,7 @@ fn muse_stream_output(
     if terminal && !node.is_empty() && state.sent_node_id == node {
       poll.root_message_complete = true;
       poll.activity_pending = false;
-      poll.stream_completion = Some(MuseCompletion { seq: state.root_event_seq, history_len: None });
+      poll.stream_completion = Some(MuseCompletion { seq: state.root_event_seq, replay: None });
     }
   }
   let outcome = if require_terminal && !terminal {
@@ -9093,7 +9093,24 @@ pub(crate) async fn sync_studio_muse_request_result(
 
 struct MuseCompletion {
   seq: Option<i64>,
-  history_len: Option<usize>,
+  replay: Option<HashMap<usize, u64>>,
+}
+
+impl MuseCompletion {
+  fn update_replay(&mut self, entries: &[&Value]) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let fingerprint = |entry: &&Value| {
+      let mut hasher = DefaultHasher::new();
+      entry.hash(&mut hasher);
+      hasher.finish()
+    };
+    // A rewritten entry stays live even if it later returns to its first observed state.
+    if let Some(replay) = &mut self.replay {
+      replay.retain(|&index, hash| entries.get(index).map(fingerprint) == Some(*hash));
+    } else {
+      self.replay = Some(entries.iter().map(fingerprint).enumerate().collect());
+    }
+  }
 }
 
 #[derive(Default)]
@@ -9150,7 +9167,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   let mut previews = HashSet::new();
   let mut seen = HashMap::new();
   if let Some(completion) = &mut poll.stream_completion {
-    completion.history_len.get_or_insert(entries.len());
+    completion.update_replay(&entries);
   }
   for (index, entry) in entries.into_iter().enumerate() {
     if muse_origin(user).zip(muse_origin(entry)).is_some_and(|(a, b)| a != b)
@@ -9166,10 +9183,9 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     let assistant = history_entry_role(entry) == "assistant";
     let tool_message = matches!(event, "message.part" | "message.tool");
     if let Some(completion) = &poll.stream_completion {
-      // Without comparable sequence numbers, the first correlated page bounds replayed progress and activity.
       let replayed = completion.seq.zip(entry.get("seq").and_then(Value::as_i64))
         .map_or_else(
-          || index < completion.history_len.unwrap_or_default()
+          || completion.replay.as_ref().is_some_and(|page| page.contains_key(&index))
             && (event == "agent.status" || tool_message || assistant || muse_incremental_progress(event)),
           |(done, seq)| seq <= done,
         );
@@ -9218,7 +9234,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     muse_candidate_matches_expected_kind(item, kind) && match &item.source {
       MuseMediaSource::HttpUrl(url) => allowed_url(url),
       MuseMediaSource::DaemonPath(path) => path.starts_with("workspace/") && !excluded.contains(path),
-      MuseMediaSource::DataUrl(_) => true,
+      MuseMediaSource::DataUrl(url) => !excluded.contains(url.trim()),
     }
   });
   // Nested media metadata can emit the same grant again as a standalone original.
@@ -10182,6 +10198,28 @@ mod tests {
   }
 
   #[test]
+  fn media_excludes_declared_inline_previews_in_either_order() {
+    let url = "data:image/png;base64,iVBORw0KGgo=";
+    for key in ["thumbnail", "preview"] {
+      let declaration = serde_json::json!({"variants":{(key):url}});
+      for inline in [
+        serde_json::json!({"type":"image","data_url":url}),
+        serde_json::json!({"type":"image","mime_type":"image/png","data_base64":"iVBORw0KGgo="}),
+      ] {
+        for pair in [[&declaration, &inline], [&inline, &declaration]] {
+          let history = serde_json::json!({"messages":[
+            {"role":"user","node_id":"target"},
+            {"role":"assistant","resources":pair,"attachments":[{"type":"image","data_url":"data:image/png;base64,YQ=="}]}
+          ]});
+          let files = media_download_candidates(&history, "target", "image", &mut MuseMediaPoll::default());
+          assert_eq!(files.len(), 1);
+          assert!(matches!(&files[0].source, MuseMediaSource::DataUrl(u) if u.ends_with(",YQ==")));
+        }
+      }
+    }
+  }
+
+  #[test]
   fn media_turn_inline_original_is_distinct_from_preview_and_upload() {
     let history = serde_json::json!({"messages":[
       {"role":"user","node_id":"target"},
@@ -10360,6 +10398,24 @@ mod tests {
       }));
       media_turn_snapshot(&history, "n1", "video", &mut poll);
       assert!(!poll.confirmed());
+    }
+  }
+
+  #[test]
+  fn media_replay_rechecks_in_place_tool_updates() {
+    let mut state = waiting_stream();
+    apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+    record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+    let mut poll = MuseMediaPoll::default();
+    let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"n1"},
+      {"event":"message.assistant","content":[{"type":"tool_call","status":"completed"}]},
+      {"role":"assistant","video_path":"workspace/first.mp4"}
+    ]});
+    for (status, count) in [("completed", 1), ("running", 0), ("running", 0), ("completed", 1)] {
+      history["messages"][1]["content"][0]["status"] = serde_json::json!(status);
+      assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), count, "{status}");
     }
   }
 
