@@ -4464,30 +4464,33 @@ fn muse_history_turn_window<'a>(
   Some((user, entries[idx + 1..idx + 1 + end_rel].to_vec()))
 }
 
+fn muse_matched_history_turn<'a>(hist_val: &'a Value, node: &str) -> Option<Vec<&'a Value>> {
+  let (user, mut window) = muse_history_turn_window(hist_val, node)?;
+  let execution = muse_execution_id(user);
+  let user_origin = muse_origin(user);
+  window.retain(|entry| {
+    if user_origin.zip(muse_origin(entry)).is_some_and(|(a, b)| a != b)
+      || execution.zip(muse_execution_id(entry)).is_some_and(|(a, b)| a != b)
+    {
+      return false;
+    }
+    muse_field(entry, "reply_to_message_id").is_none_or(|parent| {
+      parent == node
+        || muse_field(user, "message_id") == Some(parent)
+        || muse_field(user, "id") == Some(parent)
+    })
+  });
+  Some(window)
+}
+
 fn muse_history_turn<'a>(
   hist_val: &'a Value,
   sent_node_id: &str,
   seen_message_ids: Option<&HashSet<String>>,
 ) -> Vec<&'a Value> {
   let node = sent_node_id.trim();
-  if let Some((user, window)) = muse_history_turn_window(hist_val, node) {
-    let execution = muse_execution_id(user);
-    let user_origin = muse_origin(user);
-    return window
-      .into_iter()
-      .filter(|e| {
-        if user_origin.zip(muse_origin(e)).is_some_and(|(a, b)| a != b)
-          || execution.zip(muse_execution_id(e)).is_some_and(|(a, b)| a != b)
-        {
-          return false;
-        }
-        muse_field(e, "reply_to_message_id").is_none_or(|parent| {
-          parent == node
-            || muse_field(user, "message_id") == Some(parent)
-            || muse_field(user, "id") == Some(parent)
-        })
-      })
-      .collect();
+  if let Some(window) = muse_matched_history_turn(hist_val, node) {
+    return window;
   }
   let Some(ids) = seen_message_ids.filter(|ids| node.is_empty() && !ids.is_empty()) else {
     return Vec::new();
@@ -9158,7 +9161,7 @@ impl MuseMediaPoll {
 }
 
 fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
-  let Some((user, entries)) = muse_history_turn_window(history, node) else {
+  let Some(entries) = muse_matched_history_turn(history, node) else {
     // Widen the next poll only for a full page, never substitute the latest turn.
     poll.widen_history(muse_history_entries_sorted(history).len());
     return Vec::new();
@@ -9170,13 +9173,6 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     completion.update_replay(&entries);
   }
   for (index, entry) in entries.into_iter().enumerate() {
-    if muse_origin(user).zip(muse_origin(entry)).is_some_and(|(a, b)| a != b)
-      || muse_field(entry, "reply_to_message_id").is_some_and(|parent| {
-        parent != node && muse_field(user, "message_id") != Some(parent) && muse_field(user, "id") != Some(parent)
-      })
-    {
-      continue;
-    }
     collect_muse_media_recursive(entry, Some(&mut previews), true, 0, &mut candidates, &mut seen);
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
@@ -10795,6 +10791,27 @@ mod tests {
     let media = media_turn_originals(&history, "target", "video");
     assert_eq!(media.len(), 1);
     assert!(matches!(&media[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/output/shot1.mp4"));
+  }
+
+  #[test]
+  fn media_turn_rejects_foreign_execution_files_and_completion() {
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target","metadata":{"root_message_execution_id":"mine","client_device_id":"same"}},
+      {"role":"assistant","video_path":"workspace/delayed.mp4"},
+      {"event":"message.assistant","payload":{"metadata":{"root_message_execution_id":"other","client_device_id":"same"},
+        "video_path":"workspace/foreign.mp4"}}
+    ]});
+    let mut poll = MuseMediaPoll::default();
+    assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+    assert!(!poll.confirmed());
+    history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+      "event":"message.assistant","metadata":{"root_message_execution_id":"mine"},"video_path":"workspace/mine.mp4"
+    }));
+    let files = media_download_candidates(&history, "target", "video", &mut poll);
+    assert_eq!(files.len(), 2);
+    for name in ["mine", "delayed"] {
+      assert!(files.iter().any(|file| file.dedup_key == format!("daemon:workspace/{name}.mp4")));
+    }
   }
 
   #[test]
