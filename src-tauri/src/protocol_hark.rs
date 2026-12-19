@@ -650,7 +650,7 @@ fn upsert_hark_approval_state(
 #[cfg(test)]
 fn apply_hark_frame_val(parsed: &Value, messages: &mut HashMap<String, HarkMsgState>) {
   let empty = HashSet::new();
-  apply_hark_frame_val_with_ctx(parsed, "", &empty, messages);
+  apply_hark_frame_val_with_ctx(parsed, "", &empty, messages, true);
 }
 
 fn apply_hark_frame_val_with_ctx(
@@ -658,17 +658,32 @@ fn apply_hark_frame_val_with_ctx(
   cid: &str,
   ignored_request_ids: &HashSet<String>,
   messages: &mut HashMap<String, HarkMsgState>,
+  originals_only: bool,
 ) {
   let kind = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
   if kind == "snapshot" {
     let data = parsed.get("data").unwrap_or(parsed);
     if let Some(arr) = data.get("messages").and_then(|v| v.as_array()) {
       for m in arr {
-        upsert_hark_msg_with_ctx(None, m, cid, ignored_request_ids, messages);
+        upsert_hark_msg_with_ctx(None, m, cid, ignored_request_ids, messages, None);
       }
     } else if let Some(obj) = data.get("messages").and_then(|v| v.as_object()) {
-      for (id, m) in obj {
-        upsert_hark_msg_with_ctx(Some(id.as_str()), m, cid, ignored_request_ids, messages);
+      // A keyed snapshot has no insertion chronology. Treat new entries as one observation unless sequenced.
+      let mut entries: Vec<_> = obj.iter().collect();
+      let mut batch = None;
+      if originals_only {
+        let sequence = ["seq", "createdAt"].into_iter().find(|key| {
+          let mut seen = HashSet::new();
+          entries.iter().all(|(_, m)| m[*key].as_u64().is_some_and(|n| seen.insert(n)))
+        });
+        if let Some(key) = sequence {
+          entries.sort_unstable_by_key(|(_, m)| m[key].as_u64());
+        } else {
+          batch = Some(messages.values().map(|m| m.first_seen_order).max().unwrap_or(0).saturating_add(1));
+        }
+      }
+      for (id, m) in entries {
+        upsert_hark_msg_with_ctx(Some(id.as_str()), m, cid, ignored_request_ids, messages, batch);
       }
     }
     for extra_key in ["windows", "asks"] {
@@ -730,7 +745,7 @@ fn apply_hark_frame_val_with_ctx(
             }
             let id = p.get("id").or_else(|| p.get("messageId")).and_then(|v| v.as_str());
             if let Some(m) = p.get("value").or_else(|| p.get("message")) {
-              upsert_hark_msg_with_ctx(id, m, cid, ignored_request_ids, messages);
+              upsert_hark_msg_with_ctx(id, m, cid, ignored_request_ids, messages, None);
             }
           }
           "message_update" => {
@@ -842,11 +857,12 @@ fn apply_hark_frame_with_ctx(
   cid: &str,
   ignored_request_ids: &HashSet<String>,
   messages: &mut HashMap<String, HarkMsgState>,
+  originals_only: bool,
 ) {
   let Ok(parsed) = serde_json::from_str::<Value>(raw_frame) else {
     return;
   };
-  apply_hark_frame_val_with_ctx(&parsed, cid, ignored_request_ids, messages);
+  apply_hark_frame_val_with_ctx(&parsed, cid, ignored_request_ids, messages, originals_only);
 }
 
 fn upsert_hark_msg_with_ctx(
@@ -855,6 +871,7 @@ fn upsert_hark_msg_with_ctx(
   cid: &str,
   ignored_request_ids: &HashSet<String>,
   messages: &mut HashMap<String, HarkMsgState>,
+  batch: Option<u64>,
 ) {
   let Some(id) = m.get("id").and_then(|v| v.as_str()).or(fallback_id) else {
     return;
@@ -881,7 +898,9 @@ fn upsert_hark_msg_with_ctx(
     .cloned()
     .unwrap_or_default();
   let pending_approval = extract_hark_pending_approval(m, cid, ignored_request_ids);
-  let seen_order = allocate_hark_seen_order(messages, id);
+  let seen_order = batch
+    .filter(|_| !messages.contains_key(id))
+    .unwrap_or_else(|| allocate_hark_seen_order(messages, id));
   messages.insert(
     id.to_string(),
     HarkMsgState {
@@ -1398,9 +1417,9 @@ async fn poll_hark_reply(
         if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
             if let Some(raw_str) = fr.as_str() {
-              apply_hark_frame_with_ctx(raw_str, cid, ignored_request_ids, &mut messages);
+              apply_hark_frame_with_ctx(raw_str, cid, ignored_request_ids, &mut messages, originals_only);
             } else if fr.is_object() {
-              apply_hark_frame_val_with_ctx(fr, cid, ignored_request_ids, &mut messages);
+              apply_hark_frame_val_with_ctx(fr, cid, ignored_request_ids, &mut messages, originals_only);
             }
           }
         }
@@ -1545,9 +1564,9 @@ async fn send_and_poll_inner(
         if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
             if let Some(raw_str) = fr.as_str() {
-              apply_hark_frame_with_ctx(raw_str, &cid, &ignored_ids, &mut messages);
+              apply_hark_frame_with_ctx(raw_str, &cid, &ignored_ids, &mut messages, false);
             } else if fr.is_object() {
-              apply_hark_frame_val_with_ctx(fr, &cid, &ignored_ids, &mut messages);
+              apply_hark_frame_val_with_ctx(fr, &cid, &ignored_ids, &mut messages, false);
             }
           }
         }
@@ -1593,9 +1612,9 @@ async fn send_and_poll_inner(
         if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
             if let Some(raw_str) = fr.as_str() {
-              apply_hark_frame_with_ctx(raw_str, &cid, &ignored_ids, &mut messages);
+              apply_hark_frame_with_ctx(raw_str, &cid, &ignored_ids, &mut messages, false);
             } else if fr.is_object() {
-              apply_hark_frame_val_with_ctx(fr, &cid, &ignored_ids, &mut messages);
+              apply_hark_frame_val_with_ctx(fr, &cid, &ignored_ids, &mut messages, false);
             }
           }
         }
@@ -1788,9 +1807,9 @@ pub async fn resolve_approval_and_resume(
         if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
             if let Some(raw_str) = fr.as_str() {
-              apply_hark_frame_with_ctx(raw_str, cid, &ignored_ids, &mut messages);
+              apply_hark_frame_with_ctx(raw_str, cid, &ignored_ids, &mut messages, false);
             } else if fr.is_object() {
-              apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, &mut messages);
+              apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, &mut messages, false);
             }
             if let Ok(val) = fr
               .as_str()
@@ -1984,6 +2003,12 @@ fn evaluate_hark_poll_state_inner(
   } else {
     None
   };
+  let ambiguous_turn = originals_only && exp_order.is_some_and(|start| {
+    messages.values()
+      .filter(|m| m.first_seen_order == start && m.role.eq_ignore_ascii_case("user"))
+      .nth(1)
+      .is_some()
+  });
   // Media follow-ups share the response turn, but the next user message starts a different one.
   let next_turn = if originals_only {
     exp_order.and_then(|start| {
@@ -2009,7 +2034,9 @@ fn evaluate_hark_poll_state_inner(
       }
       if originals_only || !pre_poll_ok {
         return expected_response_id.is_some_and(|exp| m.id == exp)
-          || exp_order.is_some_and(|ord| m.first_seen_order > ord);
+          || (!ambiguous_turn && exp_order.is_some_and(|ord| {
+            m.first_seen_order > ord || (originals_only && pre_poll_ok && m.first_seen_order == ord)
+          }));
       }
       true
     })
@@ -2493,6 +2520,54 @@ mod tests {
     evaluate_hark_poll_state_inner(
       messages, before, &mut String::new(), &None, &mut idle, hard, None, Some("expected"), pre_poll_ok, true,
     )
+  }
+
+  #[test]
+  fn media_poll_correlates_unordered_snapshot_with_the_sent_response() {
+    for followup in ["aaa", "zzz"] {
+      let mut messages = HashMap::new();
+      apply_hark_frame_val(&serde_json::json!({"type":"snapshot","messages":{
+        "old":{"role":"assistant","attachments":[{"id":"old"}]}
+      }}), &mut messages);
+      let before = messages.keys().cloned().collect();
+      apply_hark_frame_val(&serde_json::json!({"type":"snapshot","messages":{
+        "expected":{"role":"assistant","content":"done"},
+        "middle":{"role":"user"},
+        (followup):{"role":"assistant","attachments":[{"id":"original"}]},
+        "old":{"role":"assistant","attachments":[{"id":"old"}]}
+      }}), &mut messages);
+      apply_hark_frame_val(&serde_json::json!({"type":"patches","patches":[
+        {"op":"message_add","id":"next","value":{"role":"user"}},
+        {"op":"message_add","id":"unrelated","value":{"role":"assistant","attachments":[{"id":"wrong"}]}}
+      ]}), &mut messages);
+      let Some(HarkPollDecision::Complete(_, media)) = media_decision(&messages, &before, true)
+      else { panic!("expected a completed response") };
+      assert_eq!(media, vec![serde_json::json!({"id":"original"})]);
+    }
+  }
+
+  #[test]
+  fn media_poll_uses_sequence_or_rejects_ambiguous_snapshot_followups() {
+    for ordered in [true, false] {
+      let mut messages = HashMap::new();
+      let mut frame = serde_json::json!({"type":"snapshot","messages":{
+        "z":{"role":"user","seq":1},
+        "expected":{"role":"assistant","seq":2,"content":"done","attachments":[{"id":"direct"}]},
+        "a":{"role":"assistant","seq":3,"attachments":[{"id":"original"}]},
+        "middle":{"role":"user","seq":4},
+        "unrelated":{"role":"assistant","seq":5,"attachments":[{"id":"wrong"}]}
+      }});
+      if !ordered {
+        for m in frame["messages"].as_object_mut().unwrap().values_mut() {
+          m.as_object_mut().unwrap().remove("seq");
+        }
+      }
+      apply_hark_frame_val(&frame, &mut messages);
+      let Some(HarkPollDecision::Complete(_, media)) = media_decision(&messages, &HashSet::new(), true)
+      else { panic!("expected a completed response") };
+      let ids: Vec<_> = media.iter().map(|m| m["id"].as_str().unwrap()).collect();
+      assert_eq!(ids, if ordered { vec!["direct", "original"] } else { vec!["direct"] });
+    }
   }
 
   #[test]

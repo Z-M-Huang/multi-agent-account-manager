@@ -3217,7 +3217,17 @@ fn collect_muse_media_recursive(
         .or_else(|| non_empty_json_str(map.get("kind")))
         .unwrap_or_default()
         .to_ascii_lowercase();
-      if originals_only && matches!(ptype.as_str(), "preview" | "thumbnail" | "text") {
+      if originals_only && matches!(ptype.as_str(), "preview" | "thumbnail") {
+        return;
+      }
+      if originals_only && ptype == "text" {
+        if let Some(text) = map.get("text").and_then(Value::as_str) {
+          for cand in collect_muse_bracket_media_tags(text) {
+            if matches!(&cand.source, MuseMediaSource::DaemonPath(path) if path.starts_with("workspace/")) {
+              push_or_update_muse_candidate(out, seen, cand);
+            }
+          }
+        }
         return;
       }
       let (variant_url, variant_mime, variant_path) = extract_variants_for_node(map, originals_only);
@@ -8565,6 +8575,27 @@ mod tests {
     assert_eq!(decode_studio_inline(payload, 3), Err("too_large"));
     assert_eq!(decode_studio_inline("YQ==", 0), Err("too_large"));
     assert_eq!(decode_studio_inline("?", 4), Err("original_missing"));
+  }
+
+  #[test]
+  fn media_turn_accepts_only_workspace_tags_in_correlated_text() {
+    let history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target","message_id":"user"},
+      {"role":"assistant","reply_to_message_id":"other","content":[
+        {"type":"text","text":"[video:video/mp4 workspace/output/other.mp4]"}
+      ]},
+      {"role":"assistant","reply_to_message_id":"user","content":[
+        {"type":"text","text":"[video:video/mp4 workspace/output/shot1.mp4]"},
+        {"type":"text","text":"[video:video/mp4 workspace/output/shot1.mp4]"},
+        {"type":"text","text":"[video:video/mp4 workspace/user/files/upload.mp4]"},
+        {"type":"text","text":"[video:video/mp4 https://example.org/preview.mp4]"},
+        {"type":"text","text":"workspace/output/prose.mp4","video_path":"workspace/output/preview.mp4"},
+        {"type":"thumbnail","parts":[{"type":"text","text":"[video:video/mp4 workspace/output/thumb.mp4]"}]}
+      ]}
+    ]});
+    let media = media_turn_originals(&history, "target", "video");
+    assert_eq!(media.len(), 1);
+    assert!(matches!(&media[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/output/shot1.mp4"));
   }
 
   #[test]
