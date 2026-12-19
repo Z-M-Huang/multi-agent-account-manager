@@ -3400,22 +3400,32 @@ fn extract_variants_from_media_obj(v: &Value, originals_only: bool) -> (Option<S
   (best_url, mime, path_hint)
 }
 
-fn muse_declares_preview(map: &serde_json::Map<String, Value>, url: &str) -> bool {
-  let matches = |variants: &Value| {
-    ["thumbnail", "preview"].iter().any(|key| {
-      variants.get(*key).and_then(Value::as_str).is_some_and(|preview| {
-        preview.trim() == url || normalize_muse_daemon_rel_path(preview)
-          .filter(|path| path.starts_with("workspace/"))
-          .is_some_and(|path| normalize_muse_daemon_rel_path(url).as_ref() == Some(&path))
-      })
-    })
+fn muse_source_identity(source: &str) -> std::borrow::Cow<'_, str> {
+  normalize_muse_daemon_rel_path(source)
+    .filter(|path| path.starts_with("workspace/"))
+    .map(std::borrow::Cow::Owned)
+    .unwrap_or_else(|| std::borrow::Cow::Borrowed(source.trim()))
+}
+
+fn collect_muse_previews(map: &serde_json::Map<String, Value>, previews: &mut HashSet<String>) {
+  let mut collect = |variants: &Value| {
+    for key in ["thumbnail", "preview"] {
+      if let Some(source) = variants.get(key).and_then(Value::as_str) {
+        previews.insert(muse_source_identity(source).into_owned());
+      }
+    }
   };
-  map.get("variants").is_some_and(matches) || ["media", "metadata"].iter().any(|key| {
-    let Some(value) = map.get(*key) else { return false };
+  if let Some(variants) = map.get("variants") {
+    collect(variants);
+  }
+  for key in ["media", "metadata"] {
+    let Some(value) = map.get(key) else { continue };
     let parsed = value.as_str().and_then(|_| parse_maybe_json_value(value));
     let value = parsed.as_ref().unwrap_or(value);
-    value.get("variants").is_some_and(matches) || value.pointer("/media/variants").is_some_and(matches)
-  })
+    for variants in [value.get("variants"), value.pointer("/media/variants")].into_iter().flatten() {
+      collect(variants);
+    }
+  }
 }
 
 fn extract_variants_for_node(map: &serde_json::Map<String, Value>, originals_only: bool) -> (Option<String>, Option<String>, Option<String>) {
@@ -3623,7 +3633,7 @@ fn collect_muse_bracket_media_tags(text: &str) -> Vec<MuseMediaCandidate> {
 
 fn collect_muse_media_recursive(
   node: &Value,
-  originals_only: bool,
+  mut previews: Option<&mut HashSet<String>>,
   history_text: bool,
   depth: usize,
   out: &mut Vec<MuseMediaCandidate>,
@@ -3632,10 +3642,11 @@ fn collect_muse_media_recursive(
   if depth > 16 || out.len() >= 32 {
     return;
   }
+  let originals_only = previews.is_some();
   match node {
     Value::Array(arr) => {
       for item in arr {
-        collect_muse_media_recursive(item, originals_only, false, depth + 1, out, seen);
+        collect_muse_media_recursive(item, previews.as_deref_mut(), false, depth + 1, out, seen);
       }
     }
     Value::Object(map) => {
@@ -3652,7 +3663,8 @@ fn collect_muse_media_recursive(
       if originals_only && matches!(ptype.as_str(), "preview" | "thumbnail") {
         return;
       }
-      if originals_only {
+      if let Some(previews) = previews.as_deref_mut() {
+        collect_muse_previews(map, previews);
         let fields = [
           (ptype == "text", "text"),
           (history_text, "display_text"),
@@ -3665,7 +3677,7 @@ fn collect_muse_media_recursive(
           let Some(text) = map.get(key).and_then(Value::as_str) else { continue };
           for cand in collect_muse_bracket_media_tags(text) {
             if matches!(&cand.source, MuseMediaSource::DaemonPath(path)
-              if path.starts_with("workspace/") && !muse_declares_preview(map, path))
+              if path.starts_with("workspace/") && !previews.contains(path))
             {
               push_or_update_muse_candidate(out, seen, cand);
             }
@@ -3796,7 +3808,9 @@ fn collect_muse_media_recursive(
       )
       .or(variant_path);
 
-      let allowed = |source: &String| !originals_only || !muse_declares_preview(map, source);
+      let allowed = |source: &String| {
+        previews.as_deref().is_none_or(|set| !set.contains(muse_source_identity(source).as_ref()))
+      };
       let url_field = url_field.filter(allowed);
       let path_field = path_field.filter(allowed);
       let (url_field, path_field) = if originals_only && variant_url.is_some() {
@@ -4018,9 +4032,9 @@ fn collect_muse_media_recursive(
               None
             }
           }) {
-            collect_muse_media_recursive(&parsed_str, originals_only, payload_text, depth + 1, out, seen);
+            collect_muse_media_recursive(&parsed_str, previews.as_deref_mut(), payload_text, depth + 1, out, seen);
           } else {
-            collect_muse_media_recursive(child, originals_only, payload_text, depth + 1, out, seen);
+            collect_muse_media_recursive(child, previews.as_deref_mut(), payload_text, depth + 1, out, seen);
           }
         }
       }
@@ -4032,7 +4046,7 @@ fn collect_muse_media_recursive(
 fn collect_muse_media_candidates(root: &Value) -> Vec<MuseMediaCandidate> {
   let mut out = Vec::new();
   let mut seen = HashMap::new();
-  collect_muse_media_recursive(root, false, false, 0, &mut out, &mut seen);
+  collect_muse_media_recursive(root, None, false, 0, &mut out, &mut seen);
   out
 }
 
@@ -9128,6 +9142,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     return Vec::new();
   };
   let mut candidates = Vec::new();
+  let mut previews = HashSet::new();
   let mut seen = HashMap::new();
   if let Some(completion) = &mut poll.stream_completion {
     completion.history_len.get_or_insert(entries.len());
@@ -9140,7 +9155,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     {
       continue;
     }
-    collect_muse_media_recursive(entry, true, true, 0, &mut candidates, &mut seen);
+    collect_muse_media_recursive(entry, Some(&mut previews), true, 0, &mut candidates, &mut seen);
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
     let tool_message = matches!(event, "message.part" | "message.tool");
@@ -9185,11 +9200,13 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     push_or_update_muse_candidate(&mut candidates, &mut seen, item);
   }
   let mut originals = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
+  // Later history can identify a previously deferred file or fallback as a preview.
+  let allowed_url = |url: &String| url.starts_with("https://") && !previews.contains(muse_source_identity(url).as_ref());
   originals.retain_mut(|item| {
-    item.fallback_http_url = item.fallback_http_url.take().filter(|u| u.starts_with("https://"));
+    item.fallback_http_url = item.fallback_http_url.take().filter(allowed_url);
     muse_candidate_matches_expected_kind(item, kind) && match &item.source {
-      MuseMediaSource::HttpUrl(url) => url.starts_with("https://"),
-      MuseMediaSource::DaemonPath(path) => path.starts_with("workspace/"),
+      MuseMediaSource::HttpUrl(url) => allowed_url(url),
+      MuseMediaSource::DaemonPath(path) => path.starts_with("workspace/") && !previews.contains(path),
       MuseMediaSource::DataUrl(_) => true,
     }
   });
@@ -10515,6 +10532,41 @@ mod tests {
     assert_eq!(retry[0].dedup_key, ready[1].dedup_key);
     poll.record_download(&retry[0]);
     assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+  }
+
+  #[test]
+  fn media_poll_rechecks_deferred_paths_and_grants_against_later_previews() {
+    let grant = "https://cdn.example.org/file.png?media_grant=fixture";
+    let preview = "https://cdn.example.org/preview.png?media_grant=fixture";
+    let original = "https://cdn.example.org/full.png?media_grant=original";
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","resources":[
+        {"type":"image","uri":"sandbox://workspace/thumb.png"},
+        {"type":"image","url":preview},
+        {"type":"image","path":"workspace/keep.png","variants":{"original":grant}}
+      ]}
+    ]});
+    let mut poll = MuseMediaPoll::default();
+    assert!(media_download_candidates(&history, "target", "image", &mut poll).is_empty());
+    assert_eq!(poll.deferred.len(), 3);
+    history["messages"][1] = serde_json::json!({
+      "role":"assistant","status":"completed","resources":[
+        {"type":"image","variants":{"thumbnail":"https://cdn.example.org/media/raw/workspace/thumb.png","original":original}},
+        {"type":"image","metadata":{"media":{"variants":{"preview":grant}}}},
+        {"type":"image","variants":{"preview":preview}}
+      ]
+    });
+    history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+      "role":"assistant","reply_to_message_id":"other","variants":{"preview":"workspace/keep.png"}
+    }));
+    for _ in 0..2 {
+      let files = media_download_candidates(&history, "target", "image", &mut poll);
+      assert_eq!(files.len(), 2);
+      assert!(files.iter().any(|f| matches!(&f.source, MuseMediaSource::HttpUrl(u) if u == original)));
+      let kept = files.iter().find(|f| f.dedup_key == "daemon:workspace/keep.png").unwrap();
+      assert!(kept.fallback_http_url.is_none());
+    }
   }
 
   #[test]
