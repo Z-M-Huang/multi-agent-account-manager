@@ -9125,10 +9125,11 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
     if let Some(completion) = &poll.stream_completion {
-      // Without comparable sequence numbers, the first correlated page bounds replayed deltas.
+      // Without comparable sequence numbers, the first correlated page bounds replayed progress and activity.
       let replayed = completion.seq.zip(entry.get("seq").and_then(Value::as_i64))
         .map_or_else(
-          || index < completion.history_len.unwrap_or_default() && muse_incremental_progress(event),
+          || index < completion.history_len.unwrap_or_default()
+            && (event == "agent.status" || muse_incremental_progress(event)),
           |(done, seq)| seq <= done,
         );
       if replayed {
@@ -10284,14 +10285,24 @@ mod tests {
       let mut history = serde_json::json!({"messages":[
         {"role":"user","node_id":"n1"},
         {"event":"delta.message_start","seq":seq},
+        {"event":"agent.status","seq":seq,"payload":{"activity_code":"waiting_for_subagents"}},
         {"role":"assistant","video_path":"workspace/final.mp4"}
       ]});
       for _ in 0..2 {
-        assert_eq!(media_turn_snapshot(&history, "n1", "video", &mut poll).len(), 1);
+        assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 1);
         assert!(poll.confirmed());
       }
       history["messages"].as_array_mut().unwrap().push(serde_json::json!({
-        "event":"delta.text_append","seq":seq.map(|n| n+2)
+        "event":"agent.status","seq":seq.map(|n| n+2),"payload":{"count":1}
+      }));
+      assert!(media_download_candidates(&history, "n1", "video", &mut poll).is_empty());
+      assert!(!poll.confirmed());
+      history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+        "event":"agent.status","seq":seq.map(|n| n+3),"payload":{"activity_code":"idle"}
+      }));
+      assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 1);
+      history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+        "event":"delta.text_append","seq":seq.map(|n| n+4)
       }));
       media_turn_snapshot(&history, "n1", "video", &mut poll);
       assert!(!poll.confirmed());
