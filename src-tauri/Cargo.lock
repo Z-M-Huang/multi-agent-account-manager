@@ -3163,6 +3163,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "image",
+ "infer",
  "libloading 0.7.4",
  "objc2",
  "objc2-app-kit",

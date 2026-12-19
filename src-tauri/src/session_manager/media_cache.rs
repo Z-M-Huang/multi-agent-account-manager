@@ -93,6 +93,14 @@ impl SessionManager {
       if m.contains("svg") {
         return "svg";
       }
+      match m.split(';').next().unwrap_or_default().trim() {
+        "image/bmp" => return "bmp",
+        "image/avif" => return "avif",
+        "image/heic" => return "heic",
+        "image/heif" => return "heif",
+        "image/x-icon" => return "ico",
+        _ => {}
+      }
       if m.contains("mp4") {
         return "mp4";
       }

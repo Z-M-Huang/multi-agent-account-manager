@@ -2704,6 +2704,26 @@ fn percent_encode_path_segment(input: &str) -> String {
   out
 }
 
+fn has_svg_root(bytes: &[u8]) -> bool {
+  use quick_xml::{events::Event, name::ResolveResult, NsReader};
+
+  let mut reader = NsReader::from_reader(bytes);
+  reader.config_mut().trim_text(true);
+  loop {
+    match reader.read_resolved_event() {
+      Ok((_, Event::Decl(_) | Event::Comment(_) | Event::DocType(_) | Event::PI(_))) => continue,
+      Ok((namespace, Event::Start(tag) | Event::Empty(tag))) => {
+        return tag.local_name().as_ref() == b"svg" && match namespace {
+          ResolveResult::Unbound => true,
+          ResolveResult::Bound(ns) => ns.as_ref() == b"http://www.w3.org/2000/svg",
+          ResolveResult::Unknown(_) => false,
+        };
+      }
+      _ => return false,
+    }
+  }
+}
+
 pub(crate) fn detect_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
   if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
     Some("image/png")
@@ -2713,8 +2733,21 @@ pub(crate) fn detect_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
     Some("image/webp")
   } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
     Some("image/gif")
+  } else if bytes.len() >= 26 && infer::image::is_bmp(bytes) {
+    Some("image/bmp")
+  } else if bytes.len() >= 6 && infer::image::is_ico(bytes) {
+    Some("image/x-icon")
   } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-    Some("video/mp4")
+    // AVIF may use mif1 as its major brand and declare avif only as a compatible brand.
+    if infer::image::is_avif(bytes) {
+      Some("image/avif")
+    } else if infer::image::is_heif(bytes) {
+      Some("image/heic")
+    } else if matches!(&bytes[8..12], b"mif1" | b"msf1") {
+      Some("image/heif")
+    } else {
+      Some("video/mp4")
+    }
   } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
     Some("video/webm")
   } else if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
@@ -2725,6 +2758,8 @@ pub(crate) fn detect_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
     Some("audio/ogg")
   } else if bytes.starts_with(b"%PDF-") {
     Some("application/pdf")
+  } else if has_svg_root(bytes) {
+    Some("image/svg+xml")
   } else {
     None
   }

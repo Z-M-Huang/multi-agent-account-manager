@@ -110,6 +110,38 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn supported_image_originals_keep_their_type_and_bytes() {
+  let f = Fixture::start().await;
+  let cases: &[(&str, &str, &[u8])] = &[
+    ("svg", "image/svg+xml", br#"<?xml version="1.0"?>
+      <!-- generated --><svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>"#),
+    ("bmp", "image/bmp", b"BM\x1e\0\0\0\0\0\0\0\x1a\0\0\0\x0c\0\0\0\x01\0\x01\0\x01\0\x18\0\0\0\xff\0"),
+    ("avif", "image/avif", b"\0\0\0\x14ftypavif\0\0\0\0mif1"),
+    ("avif", "image/avif", b"\0\0\0\x14ftypmif1\0\0\0\0avif"),
+    ("heic", "image/heic", b"\0\0\0\x10ftypheic\0\0\0\0"),
+    ("heif", "image/heif", b"\0\0\0\x10ftypmif1\0\0\0\0"),
+    ("ico", "image/x-icon", b"\0\0\x01\0\x01\0"),
+  ];
+  for &(ext, mime, bytes) in cases {
+    let job = f.complete(&prompt("muse", "image"), vec![bytes.to_vec()]).await;
+    let file = &job.files[0];
+    assert_eq!(file.mime, mime);
+    assert!(file.filename().ends_with(&format!(".{ext}")));
+    assert!(file.cache_name.ends_with(&format!(".{ext}")));
+    let http = f.get(&format!("/v1/files/{}/content", file.id)).send().await.unwrap();
+    assert_eq!(http.headers()["content-type"], mime);
+    assert_eq!(http.bytes().await.unwrap().as_ref(), bytes);
+    let reply = f.rpc("resources/read", json!({"uri":format!("diehao://media/{}", file.id)})).await;
+    let resource = &reply["result"]["contents"][0];
+    assert_eq!(resource["mimeType"], mime);
+    assert_eq!(resource["blob"], base64::engine::general_purpose::STANDARD.encode(bytes));
+  }
+  assert_eq!(muse::detect_mime_from_magic(b"\0\0\0\x10ftypisom\0\0\0\0"), Some("video/mp4"));
+  assert_eq!(muse::detect_mime_from_magic(b"<html><svg/></html>"), None);
+  assert_eq!(muse::detect_mime_from_magic(b"<svgish/>"), None);
+}
+
+#[tokio::test]
 async fn muse_partial_originals_survive_failed_polls_and_repeated_history() {
   let f = Fixture::start().await;
   let first = b"\x89PNG\r\n\x1a\nfirst".to_vec();
