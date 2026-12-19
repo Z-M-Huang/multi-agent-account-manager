@@ -3620,6 +3620,7 @@ fn collect_muse_bracket_media_tags(text: &str) -> Vec<MuseMediaCandidate> {
 fn collect_muse_media_recursive(
   node: &Value,
   originals_only: bool,
+  history_text: bool,
   depth: usize,
   out: &mut Vec<MuseMediaCandidate>,
   seen: &mut HashMap<String, usize>,
@@ -3630,7 +3631,7 @@ fn collect_muse_media_recursive(
   match node {
     Value::Array(arr) => {
       for item in arr {
-        collect_muse_media_recursive(item, originals_only, depth + 1, out, seen);
+        collect_muse_media_recursive(item, originals_only, false, depth + 1, out, seen);
       }
     }
     Value::Object(map) => {
@@ -3647,15 +3648,28 @@ fn collect_muse_media_recursive(
       if originals_only && matches!(ptype.as_str(), "preview" | "thumbnail") {
         return;
       }
-      if originals_only && ptype == "text" {
-        if let Some(text) = map.get("text").and_then(Value::as_str) {
+      if originals_only {
+        let fields = [
+          (ptype == "text", "text"),
+          (history_text, "display_text"),
+          (history_text, "content"),
+        ];
+        for (enabled, key) in fields {
+          if !enabled {
+            continue;
+          }
+          let Some(text) = map.get(key).and_then(Value::as_str) else { continue };
           for cand in collect_muse_bracket_media_tags(text) {
-            if matches!(&cand.source, MuseMediaSource::DaemonPath(path) if path.starts_with("workspace/")) {
+            if matches!(&cand.source, MuseMediaSource::DaemonPath(path)
+              if path.starts_with("workspace/") && !muse_declares_preview(map, path))
+            {
               push_or_update_muse_candidate(out, seen, cand);
             }
           }
         }
-        return;
+        if ptype == "text" {
+          return;
+        }
       }
       let (variant_url, variant_mime, variant_path) = extract_variants_for_node(map, originals_only);
       let mime = non_empty_json_str(
@@ -3991,6 +4005,7 @@ fn collect_muse_media_recursive(
         "metadata",
       ] {
         if let Some(child) = map.get(key) {
+          let payload_text = history_text && depth == 0 && key == "payload";
           if let Some(parsed_str) = child.as_str().and_then(|s| {
             let t = s.trim();
             if t.starts_with('{') || t.starts_with('[') {
@@ -3999,9 +4014,9 @@ fn collect_muse_media_recursive(
               None
             }
           }) {
-            collect_muse_media_recursive(&parsed_str, originals_only, depth + 1, out, seen);
+            collect_muse_media_recursive(&parsed_str, originals_only, payload_text, depth + 1, out, seen);
           } else {
-            collect_muse_media_recursive(child, originals_only, depth + 1, out, seen);
+            collect_muse_media_recursive(child, originals_only, payload_text, depth + 1, out, seen);
           }
         }
       }
@@ -4013,7 +4028,7 @@ fn collect_muse_media_recursive(
 fn collect_muse_media_candidates(root: &Value) -> Vec<MuseMediaCandidate> {
   let mut out = Vec::new();
   let mut seen = HashMap::new();
-  collect_muse_media_recursive(root, false, 0, &mut out, &mut seen);
+  collect_muse_media_recursive(root, false, false, 0, &mut out, &mut seen);
   out
 }
 
@@ -9121,7 +9136,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     {
       continue;
     }
-    collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
+    collect_muse_media_recursive(entry, true, true, 0, &mut candidates, &mut seen);
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
     if let Some(completion) = &poll.stream_completion {
@@ -9144,6 +9159,10 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
       poll.activity_pending = muse_activity_pending(&code, count);
     } else if root && event != "delta.message_done" && muse_incremental_progress(event) {
       poll.root_message_complete = false;
+    } else if root && matches!(event, "message.part" | "message.tool") {
+      if muse_message_done_has_pending_work(payload) {
+        poll.root_message_complete = false;
+      }
     } else if root && (history_entry_role(entry) == "assistant" || event == "delta.message_done") {
       let status = muse_field(entry, "status");
       let reason = muse_field(entry, "stop_reason").or_else(|| muse_field(entry, "finish_reason"));
@@ -9152,7 +9171,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
       } else if status.is_some() || reason.is_some() {
         poll.root_message_complete = matches!(status, Some("completed" | "done" | "finished"))
           || matches!(reason, Some("end_turn" | "stop"));
-      } else if event == "delta.message_done" {
+      } else if matches!(event, "delta.message_done" | "message.assistant") {
         poll.root_message_complete = true;
       }
     }
@@ -10336,6 +10355,46 @@ mod tests {
   }
 
   #[test]
+  fn media_persisted_assistant_requires_a_finished_root() {
+    for (lane, status, count, ready) in [
+      ("root", "completed", 0, true),
+      ("root", "running", 0, false),
+      ("root", "completed", 1, false),
+      ("subagent", "completed", 0, false),
+    ] {
+      let history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"event":"agent.status","payload":{"count":count}},
+        {"event":"message.assistant","payload":{"stream_lane":lane,"video_path":"workspace/final.mp4",
+          "content":[{"type":"tool_call","status":status}]}}
+      ]});
+      let mut poll = MuseMediaPoll::default();
+      let files = media_download_candidates(&history, "target", "video", &mut poll);
+      assert_eq!(poll.confirmed(), ready);
+      assert_eq!(files.len(), usize::from(ready));
+    }
+  }
+
+  #[test]
+  fn media_persisted_tool_progress_defers_early_files() {
+    for event in ["message.part", "message.tool"] {
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"event":"delta.message_done","payload":{"stop_reason":"end_turn","video_path":"workspace/early.mp4"}},
+        {"event":event,"payload":{"content":[{"type":"tool_call","status":"running"}]}}
+      ]});
+      let mut poll = MuseMediaPoll::default();
+      assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+      assert!(!poll.confirmed());
+      history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+        "event":"message.assistant","payload":{"video_path":"workspace/late.mp4"}
+      }));
+      assert_eq!(media_download_candidates(&history, "target", "video", &mut poll).len(), 2);
+      assert!(poll.confirmed());
+    }
+  }
+
+  #[test]
   fn media_completion_survives_statusless_attachment_but_not_pending_work() {
     let mut history = serde_json::json!({"messages":[
       {"role":"user","node_id":"target"},
@@ -10506,6 +10565,29 @@ mod tests {
     assert!(matches!(&items[0].source, MuseMediaSource::HttpUrl(u) if u == grant));
     history["messages"][1]["resources"][0]["variants"]["original"] = Value::Null;
     assert!(media_turn_originals(&history, "target", "video").is_empty());
+  }
+
+  #[test]
+  fn media_turn_reads_flat_workspace_tags_only_from_the_matched_reply() {
+    let history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","reply_to_message_id":"other","content":"[video:video/mp4 workspace/other.mp4]"},
+      {"event":"message.assistant","display_text":"[video:video/mp4 workspace/output/first.mp4]",
+       "content":"[video:video/mp4 workspace/output/second.mp4]",
+       "payload":{"display_text":"[video:video/mp4 workspace/output/third.mp4]",
+         "content":"[video:video/mp4 workspace/output/fourth.mp4] [video:video/mp4 workspace/user/files/upload.mp4]"}},
+      {"role":"assistant","content":"[video:video/mp4 https://example.org/external.mp4] workspace/prose.mp4"},
+      {"role":"assistant","type":"thumbnail","display_text":"[video:video/mp4 workspace/thumb.mp4]"},
+      {"role":"assistant","tool_result":{"content":"[video:video/mp4 workspace/tool-log.mp4]"}},
+      {"role":"assistant","variants":{"preview":"workspace/preview.mp4"},
+       "content":"[video:video/mp4 workspace/preview.mp4]"}
+    ]});
+    let mut poll = MuseMediaPoll::default();
+    let files = media_download_candidates(&history, "target", "video", &mut poll);
+    assert_eq!(files.len(), 4);
+    for name in ["first", "second", "third", "fourth"] {
+      assert!(files.iter().any(|file| file.dedup_key == format!("daemon:workspace/output/{name}.mp4")));
+    }
   }
 
   #[test]
