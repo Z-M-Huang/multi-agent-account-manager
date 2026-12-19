@@ -4464,23 +4464,17 @@ fn muse_history_turn_window<'a>(
   Some((user, entries[idx + 1..idx + 1 + end_rel].to_vec()))
 }
 
-fn muse_matched_history_turn<'a>(hist_val: &'a Value, node: &str) -> Option<Vec<&'a Value>> {
-  let (user, mut window) = muse_history_turn_window(hist_val, node)?;
-  let execution = muse_execution_id(user);
-  let user_origin = muse_origin(user);
-  window.retain(|entry| {
-    if user_origin.zip(muse_origin(entry)).is_some_and(|(a, b)| a != b)
-      || execution.zip(muse_execution_id(entry)).is_some_and(|(a, b)| a != b)
-    {
-      return false;
-    }
-    muse_field(entry, "reply_to_message_id").is_none_or(|parent| {
-      parent == node
-        || muse_field(user, "message_id") == Some(parent)
-        || muse_field(user, "id") == Some(parent)
-    })
-  });
-  Some(window)
+fn muse_history_entry_matches(user: &Value, node: &str, entry: &Value, allow_background: bool) -> bool {
+  if muse_origin(user).zip(muse_origin(entry)).is_some_and(|(a, b)| a != b) {
+    return false;
+  }
+  let parent = muse_field(entry, "reply_to_message_id");
+  if parent.is_some_and(|id| id != node && muse_field(user, "message_id") != Some(id) && muse_field(user, "id") != Some(id)) {
+    return false;
+  }
+  muse_execution_id(user).zip(muse_execution_id(entry)).is_none_or(|(a, b)| a == b)
+    || (allow_background && parent.is_some() && muse_field(entry, "origin") == Some("background-job")
+      && history_entry_role(entry) == "assistant")
 }
 
 fn muse_history_turn<'a>(
@@ -4489,7 +4483,8 @@ fn muse_history_turn<'a>(
   seen_message_ids: Option<&HashSet<String>>,
 ) -> Vec<&'a Value> {
   let node = sent_node_id.trim();
-  if let Some(window) = muse_matched_history_turn(hist_val, node) {
+  if let Some((user, mut window)) = muse_history_turn_window(hist_val, node) {
+    window.retain(|entry| muse_history_entry_matches(user, node, entry, false));
     return window;
   }
   let Some(ids) = seen_message_ids.filter(|ids| node.is_empty() && !ids.is_empty()) else {
@@ -9120,6 +9115,7 @@ impl MuseCompletion {
 pub(crate) struct MuseMediaPoll {
   stream_completion: Option<MuseCompletion>,
   deferred: Vec<MuseMediaCandidate>,
+  owners: HashMap<String, (usize, Option<String>)>,
   // Completed items must survive cancellation of a later download at the retrieval deadline.
   pub partial: Vec<MuseStudioMediaItem>,
   pub root_message_complete: bool,
@@ -9161,19 +9157,34 @@ impl MuseMediaPoll {
 }
 
 fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
-  let Some(entries) = muse_matched_history_turn(history, node) else {
+  let Some((user, entries)) = muse_history_turn_window(history, node) else {
     // Widen the next poll only for a full page, never substitute the latest turn.
     poll.widen_history(muse_history_entries_sorted(history).len());
     return Vec::new();
   };
   let mut candidates = Vec::new();
   let mut previews = HashSet::new();
+  let mut owners = Vec::new();
   let mut seen = HashMap::new();
   if let Some(completion) = &mut poll.stream_completion {
     completion.update_replay(&entries);
   }
   for (index, entry) in entries.into_iter().enumerate() {
+    let id = muse_field(entry, "message_id").or_else(|| muse_field(entry, "id"));
+    if !muse_history_entry_matches(user, node, entry, true) {
+      // An in-place correction can disown an earlier file even if the corrected entry omits it.
+      poll.deferred.retain(|item| {
+        !poll.owners.get(&item.dedup_key).is_some_and(|(position, owner)| {
+          owner.as_deref().zip(id).map_or(*position == index, |(a, b)| a == b)
+        })
+      });
+      continue;
+    }
+    let start = candidates.len();
     collect_muse_media_recursive(entry, Some(&mut previews), true, 0, &mut candidates, &mut seen);
+    for item in &candidates[start..] {
+      owners.push((item.dedup_key.clone(), (index, id.map(str::to_owned))));
+    }
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
     let assistant = history_entry_role(entry) == "assistant";
@@ -9214,6 +9225,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
       }
     }
   }
+  poll.owners.extend(owners);
   for item in poll.deferred.drain(..) {
     push_or_update_muse_candidate(&mut candidates, &mut seen, item);
   }
@@ -9246,6 +9258,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     !known
   });
   originals.truncate(10);
+  poll.owners.retain(|key, _| originals.iter().any(|item| item.dedup_key == *key));
   originals
 }
 
@@ -10813,6 +10826,70 @@ mod tests {
     let media = media_turn_originals(&history, "target", "video");
     assert_eq!(media.len(), 1);
     assert!(matches!(&media[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/output/shot1.mp4"));
+  }
+
+  #[test]
+  fn media_turn_accepts_only_explicitly_linked_background_continuations() {
+    for (parent, origin, device, allowed) in [
+      (Some("user"), "background-job", "same", true),
+      (Some("target"), "background-job", "same", true),
+      (None, "background-job", "same", false),
+      (Some("other"), "background-job", "same", false),
+      (Some("user"), "background-job", "other", false),
+      (Some("user"), "interactive", "same", false),
+    ] {
+      let history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target","message_id":"user",
+         "metadata":{"root_message_execution_id":"mine","client_device_id":"same"}},
+        {"role":"assistant","status":"completed","origin":origin,"reply_to_message_id":parent,
+         "metadata":{"root_message_execution_id":"async","client_device_id":device},"video_path":"workspace/final.mp4"}
+      ]});
+      let mut poll = MuseMediaPoll::default();
+      let files = media_download_candidates(&history, "target", "video", &mut poll);
+      assert_eq!(files.len(), usize::from(allowed));
+      assert_eq!(poll.confirmed(), allowed);
+      assert!(muse_history_turn(&history, "target", None).is_empty());
+    }
+  }
+
+  #[test]
+  fn media_turn_drops_deferred_files_when_their_parent_changes() {
+    for id in [None, Some("artifact")] {
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"role":"assistant","message_id":id,"video_path":"workspace/foreign.mp4"},
+        {"role":"assistant","message_id":"keep","video_path":"workspace/keep.mp4"}
+      ]});
+      let mut poll = MuseMediaPoll::default();
+      assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+      history["messages"][1] = serde_json::json!({"role":"assistant","message_id":id,"reply_to_message_id":"other"});
+      history["messages"][2] = serde_json::json!({"role":"assistant","message_id":"keep","status":"completed"});
+      if id.is_some() {
+        history["messages"].as_array_mut().unwrap().swap(1, 2);
+      }
+      let files = media_download_candidates(&history, "target", "video", &mut poll);
+      assert_eq!(files.len(), 1);
+      assert_eq!(files[0].dedup_key, "daemon:workspace/keep.mp4");
+    }
+  }
+
+  #[test]
+  fn media_turn_reused_path_does_not_inherit_a_rejected_grant() {
+    let mut poll = MuseMediaPoll::default();
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","message_id":"old","resources":[{"type":"video","path":"workspace/output.mp4",
+        "variants":{"original":"https://cdn.example.org/old.mp4?media_grant=old"}}]}
+    ]});
+    assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+    assert!(poll.deferred[0].fallback_http_url.is_some());
+    history["messages"][1]["reply_to_message_id"] = serde_json::json!("other");
+    history["messages"].as_array_mut().unwrap().insert(1, serde_json::json!({
+      "role":"assistant","message_id":"new","status":"completed","video_path":"workspace/output.mp4"
+    }));
+    let files = media_download_candidates(&history, "target", "video", &mut poll);
+    assert_eq!(files.len(), 1);
+    assert!(files[0].fallback_http_url.is_none());
   }
 
   #[test]
