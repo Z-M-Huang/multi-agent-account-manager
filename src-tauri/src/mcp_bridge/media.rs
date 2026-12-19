@@ -92,7 +92,7 @@ pub(super) async fn resource(media: &Media, access: &Access, uri: &str) -> std::
 pub(super) async fn call_tool(media: &Media, access: &Access, params: &Value, version: Option<&str>) -> Value {
   let name = params["name"].as_str().unwrap_or_default();
   match call(media, access, name, &params["arguments"]).await {
-    Ok(data) => tool_result(data, version.is_none_or(|v| v >= "2025-06-18")),
+    Ok(data) => tool_result(data, version.is_some_and(|v| v >= "2025-06-18")),
     Err(cause) => json!({"isError":true, "content":[{"type":"text","text":cause}]}),
   }
 }

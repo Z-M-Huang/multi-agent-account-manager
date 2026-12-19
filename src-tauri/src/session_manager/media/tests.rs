@@ -763,7 +763,16 @@ async fn registration_permissions_ranges_corruption_and_pruning() {
   let file = &a.files[0];
   let path = format!("/v1/files/{}/content", file.id);
   let uri = format!("diehao://media/{}", file.id);
-  let listing = f.rpc("tools/call", json!({"name":"list_attachments","arguments":{"request_id":a.id}})).await;
+  let params = json!({"name":"list_attachments","arguments":{"request_id":a.id}});
+  let legacy = f.rpc("tools/call", params.clone()).await;
+  assert_eq!(legacy["result"]["content"].as_array().unwrap().len(), 1);
+  assert_eq!(legacy["result"]["content"][0]["type"], "text");
+  let listing: Value = f.client.post(format!("{}/mcp", f.base))
+    .bearer_auth(&f.token)
+    .header("MCP-Protocol-Version", "2025-06-18")
+    .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params}))
+    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+  assert_eq!(legacy["result"]["structuredContent"], listing["result"]["structuredContent"]);
   assert_eq!(listing["result"]["structuredContent"]["files"].as_array().unwrap().len(), 2);
   assert_eq!(listing["result"]["content"][1]["type"], "resource_link");
   assert_eq!(listing["result"]["content"][1]["uri"], uri);

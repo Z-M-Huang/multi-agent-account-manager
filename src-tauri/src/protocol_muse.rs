@@ -3036,50 +3036,37 @@ fn muse_message_done_has_pending_work(payload: &Value) -> bool {
   {
     return true;
   }
-  if let Some(transcript) = parse_muse_transcript(payload.get("transcript")) {
-    if let Some(msgs) = transcript.get("messages").and_then(|m| m.as_array()) {
-      for m in msgs.iter().rev() {
-        if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-          if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
-            if parts.iter().any(|p| {
-              let ptype = p
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-              let pstatus = p
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-              if matches!(
-                ptype.as_str(),
-                "approval" | "permission" | "egress_approval"
-              ) {
-                return true;
-              }
-              if matches!(ptype.as_str(), "tool_use" | "tool_call" | "sub_agent") {
-                let has_result = p.get("result").is_some_and(|v| !v.is_null());
-                let is_terminal_status = matches!(
-                  pstatus.as_str(),
-                  "completed" | "done" | "succeeded" | "success" | "failed" | "error" | "cancelled"
-                );
-                let explicit_pending =
-                  matches!(pstatus.as_str(), "running" | "pending" | "in_progress");
-                return explicit_pending || (!has_result && !is_terminal_status);
-              }
-              false
-            }) {
-              return true;
-            }
-          }
-          break;
+  if muse_content_has_pending_work(payload) {
+    return true;
+  }
+  parse_muse_transcript(payload.get("transcript"))
+    .and_then(|transcript| {
+      let messages = transcript.get("messages")?.as_array()?;
+      let last = messages.iter().rev().find(|m| m["role"] == "assistant")?;
+      Some(muse_content_has_pending_work(last))
+    })
+    .unwrap_or(false)
+}
+
+fn muse_content_has_pending_work(message: &Value) -> bool {
+  let Some(parts) = message.get("content").and_then(Value::as_array) else {
+    return false;
+  };
+  parts.iter().any(|part| {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+    match kind.as_str() {
+      "approval" | "permission" | "egress_approval" => true,
+      "tool_use" | "tool_call" | "sub_agent" => {
+        let status = part.get("status").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
+        match status.as_str() {
+          "running" | "pending" | "in_progress" => true,
+          "completed" | "done" | "succeeded" | "success" | "failed" | "error" | "cancelled" => false,
+          _ => part["result"].is_null(),
         }
       }
+      _ => false,
     }
-  }
-  false
+  })
 }
 
 fn percent_encode_path_segment(input: &str) -> String {
@@ -9964,6 +9951,14 @@ mod tests {
     let mut pending = MuseMediaPoll::default();
     media_turn_snapshot(&history, "target", "video", &mut pending);
     assert!(!pending.confirmed);
+    history["messages"][2]["placeholders"] = serde_json::json!([]);
+    history["messages"][2]["content"] = serde_json::json!([{"type":"tool_call","status":"running"}]);
+    let files = media_turn_snapshot(&history, "target", "video", &mut pending);
+    assert_eq!(files.len(), 1);
+    assert!(!pending.confirmed);
+    history["messages"][2]["content"][0]["status"] = serde_json::json!("completed");
+    media_turn_snapshot(&history, "target", "video", &mut pending);
+    assert!(pending.confirmed);
   }
 
   #[test]
