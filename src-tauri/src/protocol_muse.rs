@@ -4725,8 +4725,7 @@ fn muse_history_entries_after_seq<'a>(hist_val: &'a Value, min_seq: i64) -> Vec<
     .collect()
 }
 
-fn muse_history_latest_meta(hist_val: &Value, media_node: Option<&str>) -> (Option<i64>, Option<String>) {
-  let entries = muse_history_entries_sorted(hist_val);
+fn muse_history_latest_meta(entries: &[&Value], media_node: Option<&str>) -> (Option<i64>, Option<String>) {
   let max_seq = entries
     .iter()
     .filter_map(|e| e.get("seq").and_then(Value::as_i64))
@@ -7907,7 +7906,7 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   extra_ignored_ids: Option<&HashSet<String>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
-  media_resume: Option<MuseMediaResume<'_>>,
+  mut media_resume: Option<MuseMediaResume<'_>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -7937,15 +7936,23 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   };
 
   let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-  let hist_path = muse_history_path_with_limit(clean_sid, 20);
-  let (baseline_seq, last_user_node_id) = match conn
-    .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(6))
-    .await
-  {
-    Ok((st, val)) if (200..300).contains(&st) => {
-      muse_history_latest_meta(&val, media_resume.as_ref().map(|(node, _)| *node))
+  let (baseline_seq, last_user_node_id) = loop {
+    let limit = media_resume.as_ref().map_or(20, |(_, poll)| poll.history_limit());
+    let hist_path = muse_history_path_with_limit(clean_sid, limit);
+    let history = match conn
+      .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(6))
+      .await
+    {
+      Ok((st, val)) if (200..300).contains(&st) => val,
+      _ => break (None, None),
+    };
+    let entries = muse_history_entries_sorted(&history);
+    if let Some((_, poll)) = media_resume.as_mut() {
+      if poll.widen_approval_history(&entries) {
+        continue;
+      }
     }
-    _ => (None, None),
+    break muse_history_latest_meta(&entries, media_resume.as_ref().map(|(node, _)| *node));
   };
 
   let sub_body = if let Some(sid) = clean_sid {
@@ -9065,6 +9072,24 @@ pub(crate) struct MuseMediaPoll {
 }
 
 impl MuseMediaPoll {
+  fn history_limit(&self) -> usize {
+    self.history_limit.unwrap_or(60)
+  }
+
+  fn widen_history(&mut self, count: usize) -> bool {
+    let limit = self.history_limit();
+    if count < limit || limit >= 960 {
+      return false;
+    }
+    self.history_limit = Some((limit * 2).min(960));
+    true
+  }
+
+  fn widen_approval_history(&mut self, entries: &[&Value]) -> bool {
+    // A newer user turn rules out resuming the requested turn, even on a full page.
+    !entries.iter().rev().any(|entry| history_entry_role(entry) == "user") && self.widen_history(entries.len())
+  }
+
   pub fn confirmed(&self) -> bool {
     self.root_message_complete && !self.activity_pending
   }
@@ -9080,10 +9105,7 @@ impl MuseMediaPoll {
 fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
   let Some((user, entries)) = muse_history_turn_window(history, node) else {
     // Widen the next poll only for a full page, never substitute the latest turn.
-    let limit = poll.history_limit.unwrap_or(60);
-    if muse_history_entries_sorted(history).len() >= limit {
-      poll.history_limit = Some((limit * 2).min(960));
-    }
+    poll.widen_history(muse_history_entries_sorted(history).len());
     return Vec::new();
   };
   let mut candidates = Vec::new();
@@ -9243,7 +9265,7 @@ async fn sync_studio_inner(
     };
   }
 
-  let limit = original.as_ref().and_then(|(_, poll)| poll.history_limit).unwrap_or(60);
+  let limit = original.as_ref().map_or(60, |(_, poll)| poll.history_limit());
   let hist_path = muse_history_path_with_limit(Some(clean_sid), limit);
   match conn
     .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
@@ -9692,6 +9714,51 @@ mod tests {
   }
 
   #[test]
+  fn media_approval_recovers_a_long_turn_before_resuming() {
+    let mut entries = vec![serde_json::json!({"role":"user","node_id":"target","seq":1})];
+    entries.extend((2..=130).map(|seq| serde_json::json!({"role":"tool","seq":seq})));
+    let mut poll = MuseMediaPoll::default();
+    let (seq, node) = loop {
+      let limit = poll.history_limit();
+      let page = serde_json::json!({"messages":&entries[entries.len().saturating_sub(limit)..]});
+      let page = muse_history_entries_sorted(&page);
+      if !poll.widen_approval_history(&page) {
+        break muse_history_latest_meta(&page, Some("target"));
+      }
+      assert!(poll.history_limit() > limit);
+    };
+    assert_eq!(poll.history_limit(), 240);
+    assert_eq!(seq, Some(130));
+    assert_eq!(node.as_deref(), Some("target"));
+    let mut state = waiting_stream();
+    state.sent_node_id = node.unwrap();
+    apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+    record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+    let _ = muse_stream_output(state, false, Some(("target", &mut poll)));
+    entries.push(serde_json::json!({"role":"assistant","video_path":"workspace/final.mp4"}));
+    let history = serde_json::json!({"messages":entries});
+    let ready = media_download_candidates(&history, "target", "video", &mut poll);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].dedup_key, "daemon:workspace/final.mp4");
+    assert!(poll.confirmed());
+  }
+
+  #[test]
+  fn media_approval_stops_at_a_different_user_or_history_bound() {
+    let mut poll = MuseMediaPoll::default();
+    let tool = serde_json::json!({"role":"tool"});
+    let other = serde_json::json!({"role":"user","node_id":"other"});
+    let mut page = vec![&tool; 60];
+    assert!(!poll.widen_approval_history(&page[..59]));
+    page[0] = &other;
+    assert!(!poll.widen_approval_history(&page));
+    assert_eq!(muse_history_latest_meta(&page, Some("target")).1, None);
+    assert_eq!(muse_history_latest_meta(&page, None).1.as_deref(), Some("other"));
+    poll.history_limit = Some(960);
+    assert!(!poll.widen_approval_history(&vec![&tool; 960]));
+  }
+
+  #[test]
   fn media_resume_preserves_only_correlated_terminal_evidence_for_statusless_files() {
     let history = serde_json::json!({"messages":[
       {"role":"user","node_id":"target"},
@@ -9708,7 +9775,7 @@ mod tests {
         {"role":"user","node_id":"target"},
         {"role":"user","node_id":"server-node","client_node_id":node}
       ]});
-      state.sent_node_id = muse_history_latest_meta(&baseline, Some("target")).1.unwrap_or_default();
+      state.sent_node_id = muse_history_latest_meta(&muse_history_entries_sorted(&baseline), Some("target")).1.unwrap_or_default();
       if !done {
         state.reply_text = "Partial output".into();
       }
