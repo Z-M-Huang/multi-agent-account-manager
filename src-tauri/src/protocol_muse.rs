@@ -4966,10 +4966,16 @@ fn muse_incremental_progress(event: &str) -> bool {
   event.starts_with("delta.") || (event.starts_with("tool.") && !is_muse_terminal_tool_event(event))
 }
 
-fn record_muse_progress(state: &mut MuseStreamState, ev_low: &str, is_subagent: bool, status_sig_changed: bool) {
-  let message_progress = muse_incremental_progress(ev_low)
-    || matches!(ev_low, "message.assistant" | "message.tool" | "message.part");
-  if message_progress && !is_subagent {
+fn record_muse_progress(
+  state: &mut MuseStreamState,
+  ev_low: &str,
+  payload: &Value,
+  is_subagent: bool,
+  status_sig_changed: bool,
+) {
+  let tool_update = matches!(ev_low, "message.tool" | "message.part");
+  let message_progress = muse_incremental_progress(ev_low) || ev_low == "message.assistant" || tool_update;
+  if message_progress && !is_subagent && (!tool_update || muse_message_done_has_pending_work(payload)) {
     state.root_message_complete = false;
   }
   if message_progress || ev_low.starts_with("subagent.") || status_sig_changed {
@@ -5400,7 +5406,7 @@ async fn process_muse_event_line(
       status_sig_changed = true;
     }
   }
-  record_muse_progress(state, &ev_low, is_subagent, status_sig_changed);
+  record_muse_progress(state, &ev_low, ev.get("payload").unwrap_or(&ev), is_subagent, status_sig_changed);
   if !is_subagent {
     record_muse_event_message_id(&ev, payload, &mut state.seen_message_ids);
   }
@@ -9764,16 +9770,40 @@ mod tests {
   }
 
   #[test]
+  fn media_stream_preserves_completion_only_for_finished_updates() {
+    let history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"n1"},
+      {"role":"assistant","video_path":"workspace/final.mp4"}
+    ]});
+    for event in ["message.part", "message.tool"] {
+      for (payload, ready) in [
+        (serde_json::json!({"video_path":"workspace/final.mp4"}), true),
+        (serde_json::json!({"content":[{"type":"tool_call","status":"completed"}]}), true),
+        (serde_json::json!({"content":[{"type":"tool_call","status":"running"}]}), false),
+      ] {
+        let mut state = waiting_stream();
+        apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+        record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+        record_muse_progress(&mut state, event, &payload, false, false);
+        assert!(state.had_progress_event);
+        let mut poll = MuseMediaPoll::default();
+        let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+        assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), usize::from(ready));
+      }
+    }
+  }
+
+  #[test]
   fn media_completion_ignores_subagent_progress_until_root_resumes() {
     let mut state = waiting_stream();
     record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
-    record_muse_progress(&mut state, "delta.message_done", true, false);
-    record_muse_progress(&mut state, "subagent.completed", false, false);
+    record_muse_progress(&mut state, "delta.message_done", &Value::Null, true, false);
+    record_muse_progress(&mut state, "subagent.completed", &Value::Null, false, false);
     assert!(state.had_progress_event);
     assert!(!muse_media_turn_complete(&state));
     apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle","count":0}));
     assert!(muse_media_turn_complete(&state));
-    record_muse_progress(&mut state, "delta.message_start", false, false);
+    record_muse_progress(&mut state, "delta.message_start", &Value::Null, false, false);
     assert!(!muse_media_turn_complete(&state));
   }
 
@@ -9857,7 +9887,7 @@ mod tests {
         state.reply_text = "Partial output".into();
       }
       apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
-      record_muse_progress(&mut state, "delta.message_start", false, false);
+      record_muse_progress(&mut state, "delta.message_start", &Value::Null, false, false);
       if done {
         record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
       }

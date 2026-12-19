@@ -995,12 +995,36 @@ async fn presign_hark_image_keys(
   out
 }
 
+fn hark_media_url(raw: &str) -> std::borrow::Cow<'_, str> {
+  if raw.starts_with("https://") || raw.starts_with("http://") || raw.starts_with("data:") {
+    raw.into()
+  } else if raw.starts_with('/') {
+    format!("https://app.hark.com{raw}").into()
+  } else {
+    format!("https://app.hark.com/{raw}").into()
+  }
+}
+
+fn hark_media_identity(raw: &str) -> std::borrow::Cow<'_, str> {
+  let full = hark_media_url(raw);
+  if full.starts_with("data:") {
+    return full;
+  }
+  let Ok(mut url) = url::Url::parse(&full) else { return full };
+  url.set_fragment(None);
+  std::borrow::Cow::Owned(url.into())
+}
+
 fn hark_direct_media_url(item: &Value, originals_only: bool) -> Option<&str> {
   let url = hark_str_field(item, &["downloadUrl", "url"])?;
-  if originals_only && (hark_str_field(item, &["previewUrl", "preview_url"]) == Some(url)
-    || hark_str_field(item, &["thumbnailUrl", "thumbnail_url"]) == Some(url))
-  {
-    return None;
+  if originals_only {
+    let direct = hark_media_identity(url);
+    for key in ["previewUrl", "preview_url", "thumbnailUrl", "thumbnail_url"] {
+      let Some(preview) = hark_str_field(item, &[key]) else { continue };
+      if hark_media_identity(preview) == direct {
+        return None;
+      }
+    }
   }
   Some(url)
 }
@@ -1046,16 +1070,7 @@ async fn resolve_hark_media_items(
     let Some(raw_url) = raw_url else {
       continue;
     };
-    let full_url = if raw_url.starts_with("https://")
-      || raw_url.starts_with("http://")
-      || raw_url.starts_with("data:")
-    {
-      raw_url.to_string()
-    } else if raw_url.starts_with('/') {
-      format!("https://app.hark.com{raw_url}")
-    } else {
-      format!("https://app.hark.com/{raw_url}")
-    };
+    let full_url = hark_media_url(raw_url).into_owned();
     let dedup_id = s3_key
       .map(|k| format!("s3:{k}"))
       .unwrap_or_else(|| format!("url:{full_url}"));
@@ -2674,6 +2689,21 @@ mod tests {
       assert!(matches!(media_decision(&messages, &HashSet::new(), true),
         Some(HarkPollDecision::NeedsApproval(_, _))));
     }
+  }
+
+  #[test]
+  fn media_request_matches_relative_preview_aliases_before_presigning() {
+    let absolute = "https://app.hark.com/images/preview.png";
+    for item in [
+      serde_json::json!({"url":"/images/preview.png","previewUrl":absolute,"s3Key":"full.png"}),
+      serde_json::json!({"downloadUrl":absolute,"thumbnail_url":"images/preview.png","s3Key":"full.png"}),
+      serde_json::json!({"url":"/images/temp/../preview.png#display","previewUrl":absolute,"s3Key":"full.png"}),
+    ] {
+      assert!(hark_direct_media_url(&item, true).is_none());
+      assert!(hark_direct_media_url(&item, false).is_some());
+    }
+    let original = serde_json::json!({"url":"/images/file.png?v=full","previewUrl":"https://app.hark.com/images/file.png?v=small"});
+    assert_eq!(hark_direct_media_url(&original, true), Some("/images/file.png?v=full"));
   }
 
   #[tokio::test]
