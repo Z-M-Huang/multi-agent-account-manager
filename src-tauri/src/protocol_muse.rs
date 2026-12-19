@@ -9251,19 +9251,16 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
 
 fn media_download_candidates(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
   let candidates = media_turn_snapshot(history, node, kind, poll);
-  // Paths and grants can be overwritten. Retain their references until a confirmed download succeeds.
-  let mut ready = Vec::new();
-  for item in candidates {
-    if matches!(item.source, MuseMediaSource::DataUrl(_)) {
-      ready.push(item);
-    } else {
-      if poll.confirmed() {
-        ready.push(item.clone());
-      }
-      poll.deferred.push(item);
-    }
+  // Later history may identify even an inline file as a preview.
+  if !poll.confirmed() {
+    poll.deferred.extend(candidates);
+    return Vec::new();
   }
-  ready
+  // Retain remote references for retries without copying inline payloads.
+  poll.deferred.extend(
+    candidates.iter().filter(|item| !matches!(item.source, MuseMediaSource::DataUrl(_))).cloned(),
+  );
+  candidates
 }
 
 #[cfg(desktop)]
@@ -10205,7 +10202,7 @@ mod tests {
         for pair in [[&declaration, &inline], [&inline, &declaration]] {
           let history = serde_json::json!({"messages":[
             {"role":"user","node_id":"target"},
-            {"role":"assistant","resources":pair,"attachments":[{"type":"image","data_url":"data:image/png;base64,YQ=="}]}
+            {"role":"assistant","status":"completed","resources":pair,"attachments":[{"type":"image","data_url":"data:image/png;base64,YQ=="}]}
           ]});
           let files = media_download_candidates(&history, "target", "image", &mut MuseMediaPoll::default());
           assert_eq!(files.len(), 1);
@@ -10572,7 +10569,32 @@ mod tests {
   }
 
   #[test]
-  fn media_poll_defers_mutable_sources_until_the_turn_finishes() {
+  fn media_poll_defers_inline_files_until_later_preview_declarations_are_checked() {
+    let preview = "data:image/png;base64,iVBORw0KGgo=";
+    for key in ["thumbnail", "preview"] {
+      let mut poll = MuseMediaPoll::default();
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"role":"assistant","attachments":[
+          {"type":"image","data_url":preview},
+          {"type":"image","data_url":"data:image/png;base64,YQ=="}
+        ]}
+      ]});
+      assert!(media_download_candidates(&history, "target", "image", &mut poll).is_empty());
+      history["messages"][1] = serde_json::json!({
+        "role":"assistant","status":"completed","resources":[
+          {"type":"image","path":"workspace/full.png","variants":{(key):preview}}
+        ]
+      });
+      let ready = media_download_candidates(&history, "target", "image", &mut poll);
+      assert_eq!(ready.len(), 2);
+      assert!(ready.iter().any(|item| item.dedup_key == "daemon:workspace/full.png"));
+      assert!(ready.iter().any(|item| matches!(&item.source, MuseMediaSource::DataUrl(u) if u.ends_with(",YQ=="))));
+    }
+  }
+
+  #[test]
+  fn media_poll_defers_all_sources_until_the_turn_finishes() {
     let mut history = serde_json::json!({"messages":[
       {"role":"user","node_id":"target"},
       {"role":"assistant","attachments":[
@@ -10582,18 +10604,18 @@ mod tests {
       ]}
     ]});
     let mut poll = MuseMediaPoll::default();
-    let early = media_download_candidates(&history, "target", "video", &mut poll);
-    assert_eq!(early.len(), 1);
-    assert!(matches!(early[0].source, MuseMediaSource::DataUrl(_)));
-    poll.record_download(&early[0]);
-    assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+    for _ in 0..2 {
+      assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+    }
     history["messages"][1]["attachments"].as_array_mut().unwrap().truncate(1);
     history["messages"][1]["status"] = serde_json::json!("completed");
     let ready = media_download_candidates(&history, "target", "video", &mut poll);
-    assert_eq!(ready.len(), 2);
+    assert_eq!(ready.len(), 3);
     assert_eq!(ready[0].dedup_key, "daemon:workspace/output.mp4");
     assert!(matches!(ready[1].source, MuseMediaSource::HttpUrl(_)));
+    assert!(matches!(ready[2].source, MuseMediaSource::DataUrl(_)));
     poll.record_download(&ready[0]);
+    poll.record_download(&ready[2]);
     let retry = media_download_candidates(&history, "target", "video", &mut poll);
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].dedup_key, ready[1].dedup_key);
