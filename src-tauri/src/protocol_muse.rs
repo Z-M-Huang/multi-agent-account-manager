@@ -9163,13 +9163,14 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     collect_muse_media_recursive(entry, Some(&mut previews), true, 0, &mut candidates, &mut seen);
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
+    let assistant = history_entry_role(entry) == "assistant";
     let tool_message = matches!(event, "message.part" | "message.tool");
     if let Some(completion) = &poll.stream_completion {
       // Without comparable sequence numbers, the first correlated page bounds replayed progress and activity.
       let replayed = completion.seq.zip(entry.get("seq").and_then(Value::as_i64))
         .map_or_else(
           || index < completion.history_len.unwrap_or_default()
-            && (event == "agent.status" || tool_message || muse_incremental_progress(event)),
+            && (event == "agent.status" || tool_message || assistant || muse_incremental_progress(event)),
           |(done, seq)| seq <= done,
         );
       if replayed {
@@ -9188,7 +9189,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
       if muse_message_done_has_pending_work(payload) {
         poll.root_message_complete = false;
       }
-    } else if root && (history_entry_role(entry) == "assistant" || event == "delta.message_done") {
+    } else if root && (assistant || event == "delta.message_done") {
       let status = muse_field(entry, "status");
       let reason = muse_field(entry, "stop_reason").or_else(|| muse_field(entry, "finish_reason"));
       if muse_message_done_has_pending_work(payload) {
@@ -9204,14 +9205,19 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   for item in poll.deferred.drain(..) {
     push_or_update_muse_candidate(&mut candidates, &mut seen, item);
   }
+  // Nested variants can emit an upload's fallback grant as a standalone URL.
+  let mut excluded = previews;
+  excluded.extend(candidates.iter().filter(|item| is_muse_candidate_uploaded(item))
+    .filter_map(|item| item.fallback_http_url.as_deref())
+    .map(|url| muse_source_identity(url).into_owned()));
   let mut originals = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
   // Later history can identify a previously deferred file or fallback as a preview.
-  let allowed_url = |url: &String| url.starts_with("https://") && !previews.contains(muse_source_identity(url).as_ref());
+  let allowed_url = |url: &String| url.starts_with("https://") && !excluded.contains(muse_source_identity(url).as_ref());
   originals.retain_mut(|item| {
     item.fallback_http_url = item.fallback_http_url.take().filter(allowed_url);
     muse_candidate_matches_expected_kind(item, kind) && match &item.source {
       MuseMediaSource::HttpUrl(url) => allowed_url(url),
-      MuseMediaSource::DaemonPath(path) => path.starts_with("workspace/") && !previews.contains(path),
+      MuseMediaSource::DaemonPath(path) => path.starts_with("workspace/") && !excluded.contains(path),
       MuseMediaSource::DataUrl(_) => true,
     }
   });
@@ -10359,15 +10365,17 @@ mod tests {
 
   #[test]
   fn media_replay_ignores_old_tool_messages_but_honors_new_work() {
-    for event in ["message.part", "message.tool"] {
+    let content = serde_json::json!([{"type":"tool_call","status":"running"}]);
+    for running in [
+      serde_json::json!({"event":"message.part","payload":{"content":content}}),
+      serde_json::json!({"event":"message.tool","payload":{"content":content}}),
+      serde_json::json!({"role":"assistant","content":content}),
+    ] {
       let mut state = waiting_stream();
       apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
       record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
       let mut poll = MuseMediaPoll::default();
       let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
-      let running = serde_json::json!({
-        "event":event,"payload":{"content":[{"type":"tool_call","status":"running"}]}
-      });
       let mut history = serde_json::json!({"messages":[
         {"role":"user","node_id":"n1"}, running,
         {"role":"assistant","video_path":"workspace/final.mp4"}
@@ -10573,6 +10581,23 @@ mod tests {
       assert!(files.iter().any(|f| matches!(&f.source, MuseMediaSource::HttpUrl(u) if u == original)));
       let kept = files.iter().find(|f| f.dedup_key == "daemon:workspace/keep.png").unwrap();
       assert!(kept.fallback_http_url.is_none());
+    }
+  }
+
+  #[test]
+  fn media_turn_excludes_uploaded_grants_from_nested_variants() {
+    let grant = "https://cdn.example.org/input.png?media_grant=upload";
+    let media = serde_json::json!({"variants":{"original":grant}});
+    for mut resource in [serde_json::json!({"media":media}), serde_json::json!({"metadata":{"media":media}})] {
+      resource["path"] = serde_json::json!("workspace/user/files/input.png");
+      resource["type"] = serde_json::json!("image");
+      let history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"event":"message.assistant","resources":[resource,{"type":"image","path":"workspace/output/final.png"}]}
+      ]});
+      let files = media_download_candidates(&history, "target", "image", &mut MuseMediaPoll::default());
+      assert_eq!(files.len(), 1);
+      assert_eq!(files[0].dedup_key, "daemon:workspace/output/final.png");
     }
   }
 
