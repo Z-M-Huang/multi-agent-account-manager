@@ -4442,7 +4442,7 @@ struct MuseStreamState {
   cur_msg_has_text: bool,
   need_paragraph_sep: bool,
   saw_message_done: bool,
-  media_turn_done: bool,
+  root_message_complete: bool,
   last_activity_code: String,
   chat_stream_ended: bool,
   last_meaningful_event_at: Instant,
@@ -4455,14 +4455,14 @@ struct MuseStreamState {
 fn record_muse_root_completion(state: &mut MuseStreamState, payload: &Value) {
   state.saw_message_done = true;
   state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
-  state.media_turn_done = !muse_turn_still_working(payload, state);
+  state.root_message_complete = !muse_message_done_has_pending_work(payload);
 }
 
 fn muse_stream_output(
   state: MuseStreamState,
   require_terminal: bool,
 ) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
-  let outcome = if require_terminal && !state.media_turn_done {
+  let outcome = if require_terminal && !muse_media_turn_complete(&state) {
     ProtocolOutcome::FallbackWebView("Muse 媒体任务尚未确认完成".to_string())
   } else {
     ProtocolOutcome::Ok(ProtocolReply {
@@ -4670,10 +4670,10 @@ fn apply_root_agent_status_update(state: &mut MuseStreamState, payload: &Value) 
   code
 }
 
-fn muse_turn_still_working(payload: &Value, state: &MuseStreamState) -> bool {
-  muse_message_done_has_pending_work(payload)
-    || state.active_subagent_count > 0
-    || is_muse_waiting_activity(&state.last_activity_code)
+fn muse_media_turn_complete(state: &MuseStreamState) -> bool {
+  state.root_message_complete
+    && state.active_subagent_count == 0
+    && !is_muse_waiting_activity(&state.last_activity_code)
 }
 
 pub struct MuseInlineAutoApprove<'a> {
@@ -4843,9 +4843,6 @@ async fn process_muse_event_line(
       .or_else(|| payload.get("subagent_count"))
       .and_then(|v| v.as_u64())
       .unwrap_or(0);
-    if is_muse_active_activity(&status_code) || count > 0 {
-      state.media_turn_done = false;
-    }
     let sig = (ev_agent_id_opt.map(ToString::to_string), status_code, count);
     if state.last_status_sig.as_ref() != Some(&sig) {
       state.last_status_sig = Some(sig);
@@ -4859,7 +4856,7 @@ async fn process_muse_event_line(
     || status_sig_changed;
   if is_progress_ev {
     if ev_name != "agent.status" {
-      state.media_turn_done = false;
+      state.root_message_complete = false;
     }
     state.last_meaningful_event_at = Instant::now();
     state.had_progress_event = true;
@@ -5219,7 +5216,7 @@ async fn process_muse_event_line(
       }
 
       if muse_can_arm_settle(state) {
-        if !state.media_turn_done {
+        if !muse_media_turn_complete(state) {
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
@@ -5282,7 +5279,7 @@ async fn process_muse_event_line(
       record_muse_root_completion(state, payload);
       state.need_paragraph_sep = !state.reply_text.trim().is_empty();
       if muse_can_arm_settle(state) {
-        if !state.media_turn_done {
+        if !muse_media_turn_complete(state) {
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
@@ -5589,7 +5586,7 @@ async fn stream_muse_reply_core(
     cur_msg_has_text: false,
     need_paragraph_sep: false,
     saw_message_done: false,
-    media_turn_done: false,
+    root_message_complete: false,
     last_activity_code: String::new(),
     chat_stream_ended: false,
     last_meaningful_event_at: Instant::now(),
@@ -7857,9 +7854,14 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     if !is_muse_subagent_event(entry, payload)
       && (history_entry_role(entry) == "assistant" || event == "delta.message_done")
     {
-      terminal = !muse_message_done_has_pending_work(payload)
-        && (matches!(muse_field(entry, "status"), Some("completed" | "done" | "finished"))
-          || matches!(muse_field(entry, "stop_reason").or_else(|| muse_field(entry, "finish_reason")), Some("end_turn" | "stop")));
+      let status = muse_field(entry, "status");
+      let reason = muse_field(entry, "stop_reason").or_else(|| muse_field(entry, "finish_reason"));
+      if muse_message_done_has_pending_work(payload) {
+        terminal = false;
+      } else if status.is_some() || reason.is_some() {
+        terminal = matches!(status, Some("completed" | "done" | "finished"))
+          || matches!(reason, Some("end_turn" | "stop"));
+      }
     }
     collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
   }
@@ -8348,7 +8350,7 @@ mod tests {
       cur_msg_has_text: false,
       need_paragraph_sep: false,
       saw_message_done: true,
-      media_turn_done: false,
+      root_message_complete: true,
       last_activity_code: "waiting_for_subagents".to_string(),
       chat_stream_ended: false,
       last_meaningful_event_at: Instant::now(),
@@ -8360,10 +8362,24 @@ mod tests {
   }
 
   #[test]
+  fn media_completion_reconciles_idle_after_root_message() {
+    for (reason, idle, complete) in [("tool_use", true, false), ("end_turn", false, false), ("end_turn", true, true)] {
+      let mut state = waiting_stream();
+      state.reply_text = "First output".into();
+      record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":reason}));
+      if idle {
+        apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle","count":0}));
+      }
+      assert_eq!(matches!(muse_stream_output(state, true).0, ProtocolOutcome::Ok(_)), complete);
+    }
+  }
+
+  #[test]
   fn partial_stream_requires_media_confirmation_but_preserves_desktop_reply() {
     let partial = || {
       let mut state = waiting_stream();
       state.saw_message_done = false;
+      state.root_message_complete = false;
       state.reply_text = "First output".into();
       apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
       state
@@ -8407,12 +8423,12 @@ mod tests {
     let mut state = waiting_stream();
 
     assert!(append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
-    assert!(muse_turn_still_working(&serde_json::json!({}), &state));
+    assert!(!muse_media_turn_complete(&state));
     // Re-sending same bubble id must not duplicate
     assert!(!append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
 
     // Root agent idle status omitting count resets active_subagent_count back to 0
-    assert!(muse_turn_still_working(&serde_json::json!({}), &state));
+    assert!(!muse_media_turn_complete(&state));
     let next_code = apply_root_agent_status_update(
       &mut state,
       &serde_json::json!({ "activity_code": "idle" }),
@@ -8420,12 +8436,12 @@ mod tests {
     assert_eq!(next_code, "idle");
     assert_eq!(state.active_subagent_count, 0);
     assert!(append_muse_bubble_text(&mut state, Some("m2"), "做好了，简单单页 PDF。", &None));
-    assert!(!muse_turn_still_working(&serde_json::json!({}), &state));
+    assert!(muse_media_turn_complete(&state));
     assert_eq!(state.reply_text, "做好了发给你。\n\n做好了，简单单页 PDF。");
 
     // Non-waiting activity_code (e.g. "responding") with active_subagent_count == 0 must not hang turn
     state.last_activity_code = "responding".to_string();
-    assert!(!muse_turn_still_working(&serde_json::json!({}), &state));
+    assert!(muse_media_turn_complete(&state));
 
     // Placeholders without explicit resolved:false / active status must not block settle
     assert!(!muse_message_done_has_pending_work(&serde_json::json!({
@@ -8487,7 +8503,7 @@ mod tests {
       cur_msg_has_text: false,
       need_paragraph_sep: true,
       saw_message_done: true,
-      media_turn_done: false,
+      root_message_complete: true,
       last_activity_code: "waiting_for_subagents".to_string(),
       chat_stream_ended: false,
       last_meaningful_event_at: Instant::now(),
@@ -8506,7 +8522,7 @@ mod tests {
     }
     assert_eq!(state.active_subagent_count, 0);
     assert_eq!(state.last_activity_code, "responding");
-    assert!(!muse_turn_still_working(&serde_json::json!({}), &state));
+    assert!(muse_media_turn_complete(&state));
 
     // Terminal vs non-terminal tool event classification
     assert!(is_muse_terminal_tool_event("tool.completed"));
@@ -8696,6 +8712,23 @@ mod tests {
     assert!(matches!(&files[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/target.mp4"));
     assert!(media_turn_snapshot(&full, "missing", "video", &mut poll).is_empty());
     assert_eq!(poll.history_limit, Some(240));
+  }
+
+  #[test]
+  fn media_completion_survives_statusless_attachment_but_not_pending_work() {
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","status":"completed"},
+      {"role":"assistant","attachments":[{"video_path":"workspace/later.mp4"}]}
+    ]});
+    let mut poll = MuseMediaPoll::default();
+    let files = media_turn_snapshot(&history, "target", "video", &mut poll);
+    assert_eq!(files.len(), 1);
+    assert!(poll.confirmed);
+    history["messages"][2]["placeholders"] = serde_json::json!([{"status":"generating"}]);
+    let mut pending = MuseMediaPoll::default();
+    media_turn_snapshot(&history, "target", "video", &mut pending);
+    assert!(!pending.confirmed);
   }
 
   #[test]
