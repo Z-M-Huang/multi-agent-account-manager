@@ -3365,8 +3365,12 @@ fn collect_muse_media_recursive(
       )
       .or(variant_path);
 
+      let allowed = |source: &String| !originals_only || !muse_declares_preview(map, source);
+      let url_field = url_field.filter(allowed);
+      let path_field = path_field.filter(allowed);
       let (url_field, path_field) = if originals_only && variant_url.is_some() {
         let daemon = non_empty_json_str(map.get("uri"))
+          .filter(allowed)
           .into_iter()
           .chain(url_field)
           .chain(path_field)
@@ -3375,9 +3379,8 @@ fn collect_muse_media_recursive(
         (daemon, None)
       } else if originals_only {
         (url_field.filter(|u| {
-          (u.starts_with("data:") || is_muse_daemon_ref_str(u)
-            || (u.starts_with("https://") && u.contains("media_grant=")))
-            && !muse_declares_preview(map, u)
+          u.starts_with("data:") || is_muse_daemon_ref_str(u)
+            || (u.starts_with("https://") && u.contains("media_grant="))
         }), path_field)
       } else {
         (url_field, path_field)
@@ -4439,6 +4442,7 @@ struct MuseStreamState {
   cur_msg_has_text: bool,
   need_paragraph_sep: bool,
   saw_message_done: bool,
+  media_turn_done: bool,
   last_activity_code: String,
   chat_stream_ended: bool,
   last_meaningful_event_at: Instant,
@@ -4446,6 +4450,28 @@ struct MuseStreamState {
   root_completed_bubbles: u32,
   last_status_sig: Option<(Option<String>, String, u64)>,
   had_progress_event: bool,
+}
+
+fn record_muse_root_completion(state: &mut MuseStreamState, payload: &Value) {
+  state.saw_message_done = true;
+  state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
+  state.media_turn_done = !muse_turn_still_working(payload, state);
+}
+
+fn muse_stream_output(
+  state: MuseStreamState,
+  require_terminal: bool,
+) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
+  let outcome = if require_terminal && !state.media_turn_done {
+    ProtocolOutcome::FallbackWebView("Muse 媒体任务尚未确认完成".to_string())
+  } else {
+    ProtocolOutcome::Ok(ProtocolReply {
+      text: state.reply_text,
+      media: state.media,
+      thread_url: None,
+    })
+  };
+  (outcome, state.captured_candidates)
 }
 
 fn muse_state_has_output(state: &MuseStreamState) -> bool {
@@ -4817,6 +4843,9 @@ async fn process_muse_event_line(
       .or_else(|| payload.get("subagent_count"))
       .and_then(|v| v.as_u64())
       .unwrap_or(0);
+    if is_muse_active_activity(&status_code) || count > 0 {
+      state.media_turn_done = false;
+    }
     let sig = (ev_agent_id_opt.map(ToString::to_string), status_code, count);
     if state.last_status_sig.as_ref() != Some(&sig) {
       state.last_status_sig = Some(sig);
@@ -4829,6 +4858,9 @@ async fn process_muse_event_line(
     || (ev_low.starts_with("tool.") && !is_muse_terminal_tool_event(&ev_low))
     || status_sig_changed;
   if is_progress_ev {
+    if ev_name != "agent.status" {
+      state.media_turn_done = false;
+    }
     state.last_meaningful_event_at = Instant::now();
     state.had_progress_event = true;
   }
@@ -5165,8 +5197,7 @@ async fn process_muse_event_line(
           state.last_emit_len = state.reply_text.len();
         }
       }
-      state.saw_message_done = true;
-      state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
+      record_muse_root_completion(state, payload);
       state.cur_msg_has_text = false;
       state.need_paragraph_sep = !state.reply_text.trim().is_empty();
 
@@ -5188,7 +5219,7 @@ async fn process_muse_event_line(
       }
 
       if muse_can_arm_settle(state) {
-        if muse_turn_still_working(payload, state) {
+        if !state.media_turn_done {
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
@@ -5248,11 +5279,10 @@ async fn process_muse_event_line(
       {
         append_muse_bubble_text(state, msg_id_owned.as_deref(), txt, progress_tx);
       }
-      state.saw_message_done = true;
-      state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
+      record_muse_root_completion(state, payload);
       state.need_paragraph_sep = !state.reply_text.trim().is_empty();
       if muse_can_arm_settle(state) {
-        if muse_turn_still_working(payload, state) {
+        if !state.media_turn_done {
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
@@ -5506,6 +5536,7 @@ async fn stream_muse_reply_with_session(
     auto_approve,
     360,
     false,
+    false,
     None,
   )
   .await
@@ -5525,6 +5556,7 @@ async fn stream_muse_reply_core(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   hard_timeout_secs: u64,
   studio_no_thumb: bool,
+  require_terminal: bool,
   expected_media_kind: Option<&str>,
 ) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
   let started_at = tokio::time::Instant::now();
@@ -5557,6 +5589,7 @@ async fn stream_muse_reply_core(
     cur_msg_has_text: false,
     need_paragraph_sep: false,
     saw_message_done: false,
+    media_turn_done: false,
     last_activity_code: String::new(),
     chat_stream_ended: false,
     last_meaningful_event_at: Instant::now(),
@@ -5637,14 +5670,7 @@ async fn stream_muse_reply_core(
             state.reply_text.len(),
             state.media.len()
           );
-          return (
-            ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text,
-              media: state.media,
-              thread_url: None,
-            }),
-            state.captured_candidates,
-          );
+          return muse_stream_output(state, require_terminal);
         }
         state.settle_deadline = None;
       }
@@ -5783,14 +5809,7 @@ async fn stream_muse_reply_core(
             state.reply_text.len(),
             state.media.len()
           );
-          return (
-            ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text,
-              media: state.media,
-              thread_url: None,
-            }),
-            state.captured_candidates,
-          );
+          return muse_stream_output(state, require_terminal);
         }
         if let Some(sd) = state.settle_deadline {
           if tokio::time::Instant::now() >= sd {
@@ -5819,14 +5838,7 @@ async fn stream_muse_reply_core(
                 state.reply_text.len(),
                 state.media.len()
               );
-              return (
-                ProtocolOutcome::Ok(ProtocolReply {
-                  text: state.reply_text,
-                  media: state.media,
-                  thread_url: None,
-                }),
-                state.captured_candidates,
-              );
+              return muse_stream_output(state, require_terminal);
             }
             state.settle_deadline = None;
           }
@@ -6146,14 +6158,7 @@ async fn stream_muse_reply_core(
       state.reply_text.len(),
       state.media.len()
     );
-    (
-      ProtocolOutcome::Ok(ProtocolReply {
-        text: state.reply_text,
-        media: state.media,
-        thread_url: None,
-      }),
-      state.captured_candidates,
-    )
+    muse_stream_output(state, require_terminal)
   } else {
     eprintln!(
       "[muse-stream] exit reason=fallback_empty elapsed={}s",
@@ -7602,6 +7607,7 @@ where
     params.auto_approve.then_some(&inline_auto),
     params.hard_timeout_secs,
     !params.allow_thumbnail_fallback,
+    defer_download,
     params.expected_media_kind.as_deref(),
   )
   .await;
@@ -7767,6 +7773,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     None,
     hard_timeout_secs,
     !allow_thumbnail_fallback,
+    false,
     expected_media_kind,
   )
   .await;
@@ -8320,6 +8327,59 @@ mod tests {
     assert!(matches!(hc[0].source, MuseMediaSource::DaemonPath(ref p) if p == "workspace/cur_turn.png"));
   }
 
+  fn waiting_stream() -> MuseStreamState {
+    MuseStreamState {
+      reply_text: String::new(),
+      media: Vec::new(),
+      seen_media_keys: HashSet::new(),
+      captured_candidates: Vec::new(),
+      studio_no_thumb: false,
+      expected_media_kind: None,
+      sent_node_id: "n1".to_string(),
+      session_id: None,
+      execution_id: None,
+      seen_message_ids: HashSet::new(),
+      root_agent_id: Some("root-agent".to_string()),
+      active_subagent_count: 1,
+      appended_msg_ids: HashSet::new(),
+      last_emit_at: Instant::now(),
+      last_emit_len: 0,
+      last_text_at: Instant::now(),
+      cur_msg_has_text: false,
+      need_paragraph_sep: false,
+      saw_message_done: true,
+      media_turn_done: false,
+      last_activity_code: "waiting_for_subagents".to_string(),
+      chat_stream_ended: false,
+      last_meaningful_event_at: Instant::now(),
+      settle_deadline: None,
+      root_completed_bubbles: 0,
+      last_status_sig: None,
+      had_progress_event: false,
+    }
+  }
+
+  #[test]
+  fn partial_stream_requires_media_confirmation_but_preserves_desktop_reply() {
+    let partial = || {
+      let mut state = waiting_stream();
+      state.saw_message_done = false;
+      state.reply_text = "First output".into();
+      apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+      state
+    };
+    assert!(muse_state_has_output(&partial()));
+    assert!(matches!(muse_stream_output(partial(), true).0, ProtocolOutcome::FallbackWebView(_)));
+    assert!(matches!(muse_stream_output(partial(), false).0, ProtocolOutcome::Ok(_)));
+
+    let mut pending = partial();
+    record_muse_root_completion(&mut pending, &serde_json::json!({"stop_reason":"tool_use"}));
+    assert!(matches!(muse_stream_output(pending, true).0, ProtocolOutcome::FallbackWebView(_)));
+    let mut done = partial();
+    record_muse_root_completion(&mut done, &serde_json::json!({"stop_reason":"end_turn"}));
+    assert!(matches!(muse_stream_output(done, true).0, ProtocolOutcome::Ok(_)));
+  }
+
   #[test]
   fn waiting_for_subagents_and_multi_bubble_accumulation() {
     assert!(is_muse_active_activity("waiting_for_subagents"));
@@ -8344,34 +8404,7 @@ mod tests {
     let sub_payload = serde_json::json!({ "text": "internal thought" });
     assert!(is_muse_subagent_event(&sub_ev, &sub_payload));
 
-    let mut state = MuseStreamState {
-      reply_text: String::new(),
-      media: Vec::new(),
-      seen_media_keys: HashSet::new(),
-      captured_candidates: Vec::new(),
-      studio_no_thumb: false,
-      expected_media_kind: None,
-      sent_node_id: "n1".to_string(),
-      session_id: None,
-      execution_id: None,
-      seen_message_ids: HashSet::new(),
-      root_agent_id: Some("root-agent".to_string()),
-      active_subagent_count: 1,
-      appended_msg_ids: HashSet::new(),
-      last_emit_at: Instant::now(),
-      last_emit_len: 0,
-      last_text_at: Instant::now(),
-      cur_msg_has_text: false,
-      need_paragraph_sep: false,
-      saw_message_done: true,
-      last_activity_code: "waiting_for_subagents".to_string(),
-      chat_stream_ended: false,
-      last_meaningful_event_at: Instant::now(),
-      settle_deadline: None,
-      root_completed_bubbles: 0,
-      last_status_sig: None,
-      had_progress_event: false,
-    };
+    let mut state = waiting_stream();
 
     assert!(append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
     assert!(muse_turn_still_working(&serde_json::json!({}), &state));
@@ -8454,6 +8487,7 @@ mod tests {
       cur_msg_has_text: false,
       need_paragraph_sep: true,
       saw_message_done: true,
+      media_turn_done: false,
       last_activity_code: "waiting_for_subagents".to_string(),
       chat_stream_ended: false,
       last_meaningful_event_at: Instant::now(),
@@ -8697,9 +8731,12 @@ mod tests {
   #[test]
   fn media_turn_rejects_granted_previews_until_original_arrives() {
     let preview = "https://cdn.example.org/thumb.png?media_grant=preview";
+    let raw = "https://cdn.example.org/media/raw/workspace/thumb.png?media_grant=preview";
     let original = "https://cdn.example.org/full.png?media_grant=original";
     for resource in [
       serde_json::json!({"type":"image","url":preview,"variants":{"thumbnail":preview}}),
+      serde_json::json!({"type":"image","url":raw,"variants":{"thumbnail":raw}}),
+      serde_json::json!({"type":"image","path":raw,"variants":{"preview":raw}}),
       serde_json::json!({"type":"image","image_url":preview,"metadata":{"media":{"variants":{"preview":preview}}}}),
     ] {
       let mut history = serde_json::json!({"messages":[
