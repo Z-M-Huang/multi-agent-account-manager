@@ -8992,6 +8992,15 @@ pub(crate) struct MuseMediaPoll {
   history_limit: Option<usize>,
 }
 
+impl MuseMediaPoll {
+  fn record_download(&mut self, item: &MuseMediaCandidate) {
+    self.downloaded.insert(item.dedup_key.clone());
+    if let Some(url) = &item.fallback_http_url {
+      self.downloaded.insert(format!("url:{url}"));
+    }
+  }
+}
+
 fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
   let Some((user, entries)) = muse_history_turn_window(history, node) else {
     // Widen the next poll only for a full page, never substitute the latest turn.
@@ -9041,8 +9050,16 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   // Nested media metadata can emit the same grant again as a standalone original.
   let fallbacks: HashSet<_> = originals.iter().filter_map(|item| item.fallback_http_url.clone()).collect();
   originals.retain(|item| !matches!(&item.source, MuseMediaSource::HttpUrl(url) if fallbacks.contains(url)));
+  originals.retain(|item| {
+    let known = poll.downloaded.contains(&item.dedup_key)
+      || item.fallback_http_url.as_ref().is_some_and(|url| poll.downloaded.contains(&format!("url:{url}")));
+    if known {
+      // A later snapshot can be the first to associate a grant with a daemon path.
+      poll.record_download(item);
+    }
+    !known
+  });
   originals.truncate(10);
-  originals.retain(|item| !poll.downloaded.contains(&item.dedup_key));
   originals
 }
 
@@ -9147,7 +9164,7 @@ async fn sync_studio_inner(
         if let Some((_, poll)) = original {
           for (candidate, item) in filtered_cands.iter().zip(&media) {
             if item.bytes.is_some() {
-              poll.downloaded.insert(candidate.dedup_key.clone());
+              poll.record_download(candidate);
             }
           }
         }
@@ -10018,6 +10035,30 @@ mod tests {
       let items = media_turn_originals(&history, "target", "image");
       assert_eq!(items.len(), 1);
       assert!(matches!(&items[0].source, MuseMediaSource::HttpUrl(url) if url == original));
+    }
+  }
+
+  #[test]
+  fn media_poll_remembers_original_source_aliases_in_both_directions() {
+    let grant = "https://cdn.example.org/file.mp4?media_grant=fixture";
+    let snapshot = |resource: Value| serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","resources":[resource]}
+    ]});
+    let url = snapshot(serde_json::json!({"type":"video","variants":{"original":grant}}));
+    let both = snapshot(serde_json::json!({"type":"video","video_path":"workspace/a.mp4","variants":{"original":grant}}));
+    let path = snapshot(serde_json::json!({"type":"video","video_path":"workspace/a.mp4"}));
+    let other = snapshot(serde_json::json!({"type":"video","video_path":"workspace/b.mp4"}));
+    for (first, next) in [(&url, &both), (&both, &url), (&path, &both)] {
+      let mut poll = MuseMediaPoll::default();
+      let items = media_turn_snapshot(first, "target", "video", &mut poll);
+      assert_eq!(items.len(), 1);
+      poll.record_download(&items[0]);
+      assert!(media_turn_snapshot(next, "target", "video", &mut poll).is_empty());
+      for repeated in [&both, &path, &url] {
+        assert!(media_turn_snapshot(repeated, "target", "video", &mut poll).is_empty());
+      }
+      assert_eq!(media_turn_snapshot(&other, "target", "video", &mut poll).len(), 1);
     }
   }
 
