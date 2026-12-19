@@ -604,13 +604,12 @@ impl Media {
       auto_approve: false,
       expected_media_kind: Some(input.kind.clone()),
     };
-    let outcome = muse::submit_media_turn(params, checkpoint).await;
     let mut poll = muse::MuseMediaPoll::default();
+    let outcome = muse::submit_media_turn(params, checkpoint, &mut poll).await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
     let mut seen = HashSet::new();
     let session = match outcome {
       MuseStudioOutcome::Completed { session_id, .. } => {
-        poll.root_message_complete = true;
         job.update(&self.manager, "retrieving", None).await?;
         session_id
       }

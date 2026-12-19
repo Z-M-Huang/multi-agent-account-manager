@@ -4927,6 +4927,7 @@ struct MuseStreamState {
   had_progress_event: bool,
   baseline_other_approval_ids: HashSet<String>,
   baseline_history_seq: Option<i64>,
+  root_event_seq: Option<i64>,
   saw_unmatched_approval_signal: bool,
   post_deny_resume: bool,
 }
@@ -4965,6 +4966,7 @@ fn muse_stream_output(
     if terminal && !node.is_empty() && state.sent_node_id == node {
       poll.root_message_complete = true;
       poll.activity_pending = false;
+      poll.stream_completion = Some(MuseCompletion { seq: state.root_event_seq, history_len: None });
     }
   }
   let outcome = if require_terminal && !terminal {
@@ -5373,6 +5375,9 @@ async fn process_muse_event_line(
     record_muse_event_message_id(&ev, payload, &mut state.seen_message_ids);
   }
   let root = muse_root_event(&mut state.root_agent_id, ev_name, ev_agent_id_opt, is_subagent);
+  if root && matches!(ev_name, "delta.message_done" | "message.assistant" | "agent.status") {
+    state.root_event_seq = ev.get("seq").and_then(Value::as_i64).or(state.root_event_seq);
+  }
   match ev_name {
     "message.user" => None,
     "delta.message_start" => {
@@ -6122,7 +6127,7 @@ async fn stream_muse_reply_with_session(
     auto_approve,
     360,
     false,
-    false,
+    None,
     None,
   )
   .await
@@ -6142,7 +6147,7 @@ async fn stream_muse_reply_core(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   hard_timeout_secs: u64,
   studio_no_thumb: bool,
-  require_terminal: bool,
+  media_turn: Option<MuseMediaResume<'_>>,
   expected_media_kind: Option<&str>,
 ) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
   Box::pin(stream_muse_reply_core_ext(
@@ -6157,11 +6162,11 @@ async fn stream_muse_reply_core(
     auto_approve,
     hard_timeout_secs,
     studio_no_thumb,
-    require_terminal,
+    media_turn.is_some(),
     expected_media_kind,
     None,
     false,
-    None,
+    media_turn,
   ))
   .await
 }
@@ -6247,6 +6252,7 @@ async fn stream_muse_reply_core_ext(
     had_progress_event: false,
     baseline_other_approval_ids,
     baseline_history_seq,
+    root_event_seq: None,
     saw_unmatched_approval_signal: false,
     post_deny_resume,
   };
@@ -8101,6 +8107,7 @@ pub async fn sync_session_reply_or_approval(
     had_progress_event: false,
     baseline_other_approval_ids: HashSet::new(),
     baseline_history_seq: None,
+    root_event_seq: None,
     saw_unmatched_approval_signal: false,
     post_deny_resume: false,
   };
@@ -8683,16 +8690,17 @@ where
 pub(crate) async fn submit_media_turn(
   params: MuseStudioSendParams,
   checkpoint: SubmissionCheckpoint<'_, bool>,
+  poll: &mut MuseMediaPoll,
 ) -> MuseStudioOutcome {
   // Only matching history can establish ownership of the original, including after a stream timeout.
-  send_studio_inner(params, None, |_, _| checkpoint(true), Some(checkpoint)).await
+  send_studio_inner(params, None, |_, _| checkpoint(true), Some((checkpoint, poll))).await
 }
 
 async fn send_studio_inner<F, Fut>(
   params: MuseStudioSendParams,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   on_before_send: F,
-  media_checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+  mut media_checkpoint: Option<(SubmissionCheckpoint<'_, bool>, &mut MuseMediaPoll)>,
 ) -> MuseStudioOutcome
 where
   F: FnOnce(String, String) -> Fut,
@@ -8811,12 +8819,12 @@ where
     params.auto_approve.then_some(&inline_auto),
     params.hard_timeout_secs,
     !params.allow_thumbnail_fallback,
-    defer_download,
+    media_checkpoint.as_mut().map(|(_, poll)| (request_node_id.as_str(), &mut **poll)),
     params.expected_media_kind.as_deref(),
   )
   .await;
 
-  if let Some(checkpoint) = media_checkpoint {
+  if let Some((checkpoint, _)) = media_checkpoint {
     if let Some(rejection) = conn.media_send.rejection(checkpoint).await {
       return rejection;
     }
@@ -8988,7 +8996,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     None,
     hard_timeout_secs,
     !allow_thumbnail_fallback,
-    false,
+    None,
     expected_media_kind,
   )
   .await;
@@ -9040,8 +9048,15 @@ pub(crate) async fn sync_studio_muse_request_result(
   ).await
 }
 
+struct MuseCompletion {
+  seq: Option<i64>,
+  history_len: Option<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct MuseMediaPoll {
+  stream_completion: Option<MuseCompletion>,
+  deferred: Vec<MuseMediaCandidate>,
   pub root_message_complete: bool,
   activity_pending: bool,
   root_agent_id: Option<String>,
@@ -9073,7 +9088,10 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   };
   let mut candidates = Vec::new();
   let mut seen = HashMap::new();
-  for entry in entries {
+  if let Some(completion) = &mut poll.stream_completion {
+    completion.history_len.get_or_insert(entries.len());
+  }
+  for (index, entry) in entries.into_iter().enumerate() {
     if muse_origin(user).zip(muse_origin(entry)).is_some_and(|(a, b)| a != b)
       || muse_field(entry, "reply_to_message_id").is_some_and(|parent| {
         parent != node && muse_field(user, "message_id") != Some(parent) && muse_field(user, "id") != Some(parent)
@@ -9081,8 +9099,20 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     {
       continue;
     }
+    collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
+    if let Some(completion) = &poll.stream_completion {
+      // Without comparable sequence numbers, the first correlated page bounds replayed deltas.
+      let replayed = completion.seq.zip(entry.get("seq").and_then(Value::as_i64))
+        .map_or_else(
+          || index < completion.history_len.unwrap_or_default() && muse_incremental_progress(event),
+          |(done, seq)| seq <= done,
+        );
+      if replayed {
+        continue;
+      }
+    }
     let root = muse_root_event(
       &mut poll.root_agent_id, event, muse_agent_id(entry, payload), is_muse_subagent_event(entry, payload),
     );
@@ -9103,7 +9133,9 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
         poll.root_message_complete = true;
       }
     }
-    collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
+  }
+  for item in poll.deferred.drain(..) {
+    push_or_update_muse_candidate(&mut candidates, &mut seen, item);
   }
   let mut originals = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
   originals.retain_mut(|item| {
@@ -9128,6 +9160,23 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   });
   originals.truncate(10);
   originals
+}
+
+fn media_download_candidates(history: &Value, node: &str, kind: &str, poll: &mut MuseMediaPoll) -> Vec<MuseMediaCandidate> {
+  let candidates = media_turn_snapshot(history, node, kind, poll);
+  // Paths and grants can be overwritten. Retain their references until a confirmed download succeeds.
+  let mut ready = Vec::new();
+  for item in candidates {
+    if matches!(item.source, MuseMediaSource::DataUrl(_)) {
+      ready.push(item);
+    } else {
+      if poll.confirmed() {
+        ready.push(item.clone());
+      }
+      poll.deferred.push(item);
+    }
+  }
+  ready
 }
 
 #[cfg(desktop)]
@@ -9206,7 +9255,7 @@ async fn sync_studio_inner(
     Ok((st, val)) if (200..300).contains(&st) => {
       let has_user_entry = muse_history_turn_window(&val, clean_nid).is_some();
       let (mut text, cands) = if let Some((kind, poll)) = original.as_mut() {
-        (String::new(), media_turn_snapshot(&val, clean_nid, kind, poll))
+        (String::new(), media_download_candidates(&val, clean_nid, kind, poll))
       } else {
         collect_studio_history_candidates_and_text(&val, clean_nid)
       };
@@ -9609,6 +9658,7 @@ mod tests {
       had_progress_event: false,
       baseline_other_approval_ids: HashSet::new(),
       baseline_history_seq: None,
+      root_event_seq: None,
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
     }
@@ -9817,6 +9867,7 @@ mod tests {
       had_progress_event: false,
       baseline_other_approval_ids: HashSet::new(),
       baseline_history_seq: None,
+      root_event_seq: None,
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
     };
@@ -10155,6 +10206,32 @@ mod tests {
   }
 
   #[test]
+  fn media_history_replays_attachments_without_undoing_stream_completion() {
+    for seq in [None, Some(10)] {
+      let mut state = waiting_stream();
+      apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+      record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+      let mut poll = MuseMediaPoll::default();
+      state.root_event_seq = seq.map(|n| n+1);
+      let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"n1"},
+        {"event":"delta.message_start","seq":seq},
+        {"role":"assistant","video_path":"workspace/final.mp4"}
+      ]});
+      for _ in 0..2 {
+        assert_eq!(media_turn_snapshot(&history, "n1", "video", &mut poll).len(), 1);
+        assert!(poll.confirmed());
+      }
+      history["messages"].as_array_mut().unwrap().push(serde_json::json!({
+        "event":"delta.text_append","seq":seq.map(|n| n+2)
+      }));
+      media_turn_snapshot(&history, "n1", "video", &mut poll);
+      assert!(!poll.confirmed());
+    }
+  }
+
+  #[test]
   fn media_recovery_waits_for_new_root_progress_after_an_early_output() {
     for event in ["delta.message_start", "delta.text_append"] {
       let mut history = serde_json::json!({"messages":[
@@ -10242,6 +10319,36 @@ mod tests {
     history["messages"][5]["placeholders"] = serde_json::json!([]);
     assert!(media_turn_snapshot(&history, "target", "video", &mut poll).is_empty());
     assert!(poll.confirmed());
+  }
+
+  #[test]
+  fn media_poll_defers_mutable_sources_until_the_turn_finishes() {
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","attachments":[
+        {"type":"video","video_path":"workspace/output.mp4"},
+        {"type":"video","url":"https://cdn.example.org/file.mp4?media_grant=fixture"},
+        {"type":"video","data_url":"data:video/mp4;base64,YQ=="}
+      ]}
+    ]});
+    let mut poll = MuseMediaPoll::default();
+    let early = media_download_candidates(&history, "target", "video", &mut poll);
+    assert_eq!(early.len(), 1);
+    assert!(matches!(early[0].source, MuseMediaSource::DataUrl(_)));
+    poll.record_download(&early[0]);
+    assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
+    history["messages"][1]["attachments"].as_array_mut().unwrap().truncate(1);
+    history["messages"][1]["status"] = serde_json::json!("completed");
+    let ready = media_download_candidates(&history, "target", "video", &mut poll);
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0].dedup_key, "daemon:workspace/output.mp4");
+    assert!(matches!(ready[1].source, MuseMediaSource::HttpUrl(_)));
+    poll.record_download(&ready[0]);
+    let retry = media_download_candidates(&history, "target", "video", &mut poll);
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].dedup_key, ready[1].dedup_key);
+    poll.record_download(&retry[0]);
+    assert!(media_download_candidates(&history, "target", "video", &mut poll).is_empty());
   }
 
   #[test]
