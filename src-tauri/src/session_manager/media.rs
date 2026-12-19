@@ -399,10 +399,13 @@ impl Output {
   }
 }
 
+async fn media_checkpoint(started: &AtomicBool, sending: bool) -> std::result::Result<(), String> {
+  started.store(sending, Ordering::Relaxed);
+  Ok(())
+}
+
 impl Media {
   async fn generate(&self, job: &mut Receipt, input: &Prompt, candidates: &[AccountKey]) -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let mut failure = "account_unavailable";
     for key in candidates {
       let _guard = self.manager.acquire_account_protocol_channel(key).await;
@@ -421,11 +424,7 @@ impl Media {
       job.account = key.clone();
       job.update(&self.manager, "processing", None).await?;
       let started = AtomicBool::new(false);
-      // Once a write begins, even an uncertain result must stay with this account.
-      let checkpoint: SubmissionCheckpoint<'_, bool> = &|sending| {
-        started.fetch_or(sending, Ordering::Relaxed);
-        Box::pin(async { Ok(()) })
-      };
+      let checkpoint: SubmissionCheckpoint<'_, bool> = &|sending| Box::pin(media_checkpoint(&started, sending));
       match self.generate_on_account(job, input, key, checkpoint).await {
         Err(cause @ ("proxy_unavailable" | "provider_auth_required" | "provider_failed"))
           if !started.load(Ordering::Relaxed) => failure = cause,
@@ -545,6 +544,39 @@ impl Media {
     Ok(confirmed)
   }
 
+  async fn resume_muse_approval(
+    &self,
+    account: &AccountKey,
+    proxy: Option<&Url>,
+    cookie: &str,
+    session: &str,
+    mut approval: DirectApprovalRequest,
+    seen: &mut HashSet<String>,
+  ) -> Result<()> {
+    loop {
+      let id = approval.approval_id.trim();
+      if !self.manager.auto_approve.load(Ordering::SeqCst)
+        || approval.conversation_id.as_deref().map(str::trim) != Some(session)
+        || id.is_empty()
+        || seen.len() >= MAX_PROTOCOL_AUTO_APPROVALS
+        || !seen.insert(id.to_owned())
+      {
+        return Err("approval_required");
+      }
+      let decision = pick_muse_auto_approve_decision(&approval).ok_or("approval_required")?;
+      // Keep one approval budget across stream resumes and delayed history polls.
+      match Box::pin(self.manager.resolve_muse_approval_with_tracking(
+        account, proxy, cookie, Some(session), id, &decision, approval.message_revision,
+        approval.allow_always_scope.as_deref(), None, false,
+      )).await {
+        ProtocolOutcome::NeedsApproval { approval: next, .. } => approval = next,
+        ProtocolOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
+        // Only the original turn's history can confirm completion after a resume.
+        ProtocolOutcome::Ok(_) | ProtocolOutcome::FallbackWebView(_) => return Ok(()),
+      }
+    }
+  }
+
   async fn muse_originals(
     &self,
     job: &mut Receipt,
@@ -554,6 +586,7 @@ impl Media {
     checkpoint: SubmissionCheckpoint<'_, bool>,
     root: &Path,
   ) -> Result<()> {
+    let _in_flight = MuseInFlightGuard::enter(&self.manager.in_flight_protocol_muse, base_account_key(&job.account));
     let node = Uuid::new_v4().to_string();
     let params = muse::MuseStudioSendParams {
       account_uuid: job.account.uuid.clone(),
@@ -567,11 +600,14 @@ impl Media {
       hard_timeout_secs: 600,
       allow_thumbnail_fallback: false,
       max_media_bytes: muse::MUSE_MAX_LOCAL_STREAM_BYTES as usize,
+      // Studio has a separate picker. Both media approval paths use the live protocol policy below.
       auto_approve: false,
       expected_media_kind: Some(input.kind.clone()),
     };
     let outcome = muse::submit_media_turn(params, checkpoint).await;
     let mut poll = muse::MuseMediaPoll::default();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut seen = HashSet::new();
     let session = match outcome {
       MuseStudioOutcome::Completed { session_id, .. } => {
         poll.confirmed = true;
@@ -583,10 +619,14 @@ impl Media {
         session_id
       }
       MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
-      MuseStudioOutcome::NeedsApproval { .. } => return Err("approval_required"),
+      MuseStudioOutcome::NeedsApproval { session_id, approval, .. } => {
+        tokio::time::timeout_at(deadline, self.resume_muse_approval(
+          &job.account, proxy, cookie, &session_id, approval, &mut seen,
+        )).await.map_err(|_| "original_timeout")??;
+        session_id
+      }
       MuseStudioOutcome::FailedBeforeSubmit(_) => return Err("provider_failed"),
     };
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
     for attempt in 1..=120 {
       let outcome =
         tokio::time::timeout_at(deadline, muse::read_media_turn(proxy, cookie, &session, &node, &input.kind, &mut poll))
@@ -613,7 +653,12 @@ impl Media {
           }
         }
         MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
-        MuseStudioOutcome::NeedsApproval { .. } => return Err("approval_required"),
+        MuseStudioOutcome::NeedsApproval { approval, .. } => {
+          poll.confirmed = false;
+          tokio::time::timeout_at(deadline, self.resume_muse_approval(
+            &job.account, proxy, cookie, &session, approval, &mut seen,
+          )).await.map_err(|_| "original_timeout")??;
+        }
         MuseStudioOutcome::FailedBeforeSubmit(_) => return Err("provider_failed"),
         MuseStudioOutcome::NeedsVerify { .. } => {}
       }

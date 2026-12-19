@@ -9013,7 +9013,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   let mut candidates = Vec::new();
   let mut seen = HashMap::new();
   for entry in entries {
-    if muse_origin(entry).is_some_and(|id| id != node)
+    if muse_origin(user).zip(muse_origin(entry)).is_some_and(|(a, b)| a != b)
       || muse_field(entry, "reply_to_message_id").is_some_and(|parent| {
         parent != node && muse_field(user, "message_id") != Some(parent) && muse_field(user, "id") != Some(parent)
       })
@@ -9930,6 +9930,20 @@ mod tests {
     assert!(matches!(&files[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/target.mp4"));
     assert!(media_turn_snapshot(&full, "missing", "video", &mut poll).is_empty());
     assert_eq!(poll.history_limit, Some(240));
+  }
+
+  #[test]
+  fn media_turn_matches_the_users_device_independently_of_the_request_node() {
+    let history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target","chat_context":{"device_id":"device"}},
+      {"role":"assistant","metadata":{"client_device_id":"device"},"status":"completed","video_path":"workspace/right.mp4"},
+      {"role":"assistant","chat_context":{"device_id":"other"},"status":"pending","video_path":"workspace/wrong.mp4"}
+    ]});
+    let mut poll = MuseMediaPoll::default();
+    let files = media_turn_snapshot(&history, "target", "video", &mut poll);
+    assert!(poll.confirmed);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].dedup_key, "daemon:workspace/right.mp4");
   }
 
   #[test]

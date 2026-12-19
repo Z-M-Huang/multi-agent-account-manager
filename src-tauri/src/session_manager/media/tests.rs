@@ -997,3 +997,81 @@ async fn saved_originals() {
     assert!(status.success());
   }
 }
+
+fn muse_approval() -> DirectApprovalRequest {
+  serde_json::from_value(json!({
+    "provider":"muse", "approvalId":"approve-1", "conversationId":"session-1",
+    "summary":"Allow Muse to share information with upload.gofile.io?",
+    "displayHint":"tool_consent | upload_file",
+    "options":[{"label":"Allow", "decision":"allow_once", "destructive":false}]
+  })).unwrap()
+}
+
+#[tokio::test]
+async fn muse_watcher_rechecks_account_ownership_and_live_setting() {
+  let f = Fixture::start().await;
+  let manager = &f.media.manager;
+  let keys = &f.access.models["muse"];
+  let approval = muse_approval();
+  manager.auto_approve.store(true, Ordering::SeqCst);
+  let watcher = |key| manager.watcher_muse_decision(key, &approval);
+  assert_eq!(watcher(&keys[0]).as_deref(), Some("allow_once"));
+  {
+    let _guard = MuseInFlightGuard::enter(&manager.in_flight_protocol_muse, base_account_key(&keys[0]));
+    assert_eq!(watcher(&keys[0]), None);
+    assert_eq!(watcher(&keys[1]).as_deref(), Some("allow_once"));
+  }
+  assert_eq!(watcher(&keys[0]).as_deref(), Some("allow_once"));
+  manager.auto_approve.store(false, Ordering::SeqCst);
+  assert_eq!(watcher(&keys[0]), None);
+}
+
+#[tokio::test]
+async fn muse_media_approval_uses_global_policy_and_keeps_the_receipt() {
+  let f = Fixture::start().await;
+  let input = serde_json::from_value(prompt("muse", "video")).unwrap();
+  let (mut job, _) = f.media.reserve(&f.access, &input).await.unwrap();
+  job.update(&f.media.manager, "processing", None).await.unwrap();
+  let manager = &f.media.manager;
+  let resume = async |approval, seen: &mut HashSet<String>| {
+    f.media.resume_muse_approval(&job.account, None, "", "session-1", approval, seen).await
+  };
+  manager.auto_approve.store(false, Ordering::SeqCst);
+  assert_eq!(resume(muse_approval(), &mut HashSet::new()).await, Err("approval_required"));
+  manager.auto_approve.store(true, Ordering::SeqCst);
+  let mut unsafe_request = muse_approval();
+  unsafe_request.summary = "Proceed with payment checkout".into();
+  assert_eq!(resume(unsafe_request, &mut HashSet::new()).await, Err("approval_required"));
+  for session in [None, Some("other".into())] {
+    let mut unrelated = muse_approval();
+    unrelated.conversation_id = session;
+    assert_eq!(resume(unrelated, &mut HashSet::new()).await, Err("approval_required"));
+  }
+  let mut seen = HashSet::new();
+  {
+    let locked = manager.inner.lock().await;
+    let mut pending = std::pin::pin!(resume(muse_approval(), &mut seen));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert_eq!(manager.watcher_muse_decision(&job.account, &muse_approval()), None);
+    drop(locked);
+    // An empty cookie stops the real resume path before any provider connection.
+    assert_eq!(pending.await, Err("provider_auth_required"));
+  }
+  assert_eq!(manager.watcher_muse_decision(&job.account, &muse_approval()).as_deref(), Some("allow_once"));
+  assert_eq!(resume(muse_approval(), &mut seen).await, Err("approval_required"));
+  let (same, fresh) = f.media.reserve(&f.access, &input).await.unwrap();
+  assert!(!fresh);
+  assert_eq!(same.id, job.id);
+  assert_eq!(same.status, "processing");
+}
+
+#[tokio::test]
+async fn media_checkpoint_permits_failover_only_after_confirmed_rejection() {
+  let started = AtomicBool::new(false);
+  media_checkpoint(&started, true).await.unwrap();
+  assert!(started.load(Ordering::Relaxed));
+  media_checkpoint(&started, false).await.unwrap();
+  assert!(!started.load(Ordering::Relaxed));
+  media_checkpoint(&started, true).await.unwrap();
+  assert!(started.load(Ordering::Relaxed));
+}

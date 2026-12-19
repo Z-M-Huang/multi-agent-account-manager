@@ -1520,6 +1520,10 @@ pub(crate) async fn send_media_request(
   send_and_poll_inner(proxy_url, cookie_header, timezone, prompt, &[], None, None, Some(checkpoint), true).await
 }
 
+fn hark_send_rejected(status: u16, uncertain_first_send: bool) -> bool {
+  !uncertain_first_send && matches!(status, 400 | 401 | 403 | 404 | 422 | 429)
+}
+
 async fn send_and_poll_inner(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1657,6 +1661,7 @@ async fn send_and_poll_inner(
       }
     }
     let send_url = format!("{HARK_API_BASE}/messages/send");
+    let mut uncertain_first_send = false;
     let send_resp = match client
       .post(&send_url)
       .query(&[("cid", cid.as_str())])
@@ -1667,6 +1672,8 @@ async fn send_and_poll_inner(
     {
       Ok(r) => r,
       Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
+        // A rejected retry cannot establish whether the original media send was accepted.
+        uncertain_first_send = originals_only;
         crate::protocol_client::evict_protocol_http_client(proxy_url);
         match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 60) {
           Ok(fresh) => {
@@ -1704,7 +1711,7 @@ async fn send_and_poll_inner(
       }
     };
     let status = send_resp.status().as_u16();
-    if matches!(status, 400 | 401 | 403 | 404 | 422 | 429) {
+    if hark_send_rejected(status, uncertain_first_send) {
       if let Some(checkpoint) = checkpoint {
         if let Err(error) = checkpoint(false).await {
           return ProtocolOutcome::FallbackWebView(error);
@@ -2557,6 +2564,16 @@ pub async fn redeem_hark_desktop_code(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn hark_send_rejection_requires_an_unambiguous_response() {
+    for status in [401, 429] {
+      assert!(hark_send_rejected(status, false));
+      assert!(!hark_send_rejected(status, true));
+    }
+    assert!(!hark_send_rejected(503, false));
+    assert!(!hark_send_rejected(200, false));
+  }
 
   fn media_decision(
     messages: &HashMap<String, HarkMsgState>,

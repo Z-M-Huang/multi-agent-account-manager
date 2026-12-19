@@ -1600,6 +1600,15 @@ impl SessionManager {
     res
   }
 
+  fn watcher_muse_decision(&self, key: &AccountKey, approval: &DirectApprovalRequest) -> Option<String> {
+    if !self.auto_approve.load(Ordering::SeqCst)
+      || self.in_flight_protocol_muse.lock().ok()?.contains_key(&base_account_key(key))
+    {
+      return None;
+    }
+    pick_muse_auto_approve_decision(approval)
+  }
+
   fn start_webview_auto_approve_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
@@ -1809,7 +1818,7 @@ impl SessionManager {
           let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
             proxy_url.as_ref(),
             &cookie_header,
-            pick_muse_auto_approve_decision,
+            |approval| mgr.watcher_muse_decision(&key, approval),
           )
           .await;
         }
