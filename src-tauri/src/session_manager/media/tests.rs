@@ -110,6 +110,45 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn stalled_blob_write_releases_permit_for_next_reader() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpSocket;
+  use tokio::time::{advance, pause, resume, timeout, Duration};
+
+  let f = Fixture::start().await;
+  let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+  bytes.resize(1024 * 1024, 42);
+  let job = f.complete(&prompt("muse", "image"), vec![bytes]).await;
+  let params = json!({"uri":format!("diehao://media/{}", job.files[0].id)});
+  let body = json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":params}).to_string();
+  let listener = TcpSocket::new_v4().unwrap();
+  listener.set_send_buffer_size(4096).unwrap();
+  listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+  let listener = listener.listen(1).unwrap();
+  let client = TcpSocket::new_v4().unwrap();
+  client.set_recv_buffer_size(4096).unwrap();
+  let mut client = client.connect(listener.local_addr().unwrap()).await.unwrap();
+  let (socket, _) = listener.accept().await.unwrap();
+  let media = f.media.clone();
+  let token = f.token.clone();
+  let server = tokio::spawn(async move {
+    crate::mcp_bridge::handle_local_mcp_http(socket, media, &token).await
+  });
+  let request = format!("POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}", f.token, body.len());
+  client.write_all(request.as_bytes()).await.unwrap();
+  let mut header = [0; 12];
+  timeout(Duration::from_secs(10), client.read_exact(&mut header)).await.unwrap().unwrap();
+  assert_eq!(&header, b"HTTP/1.1 200");
+  pause();
+  advance(Duration::from_secs(61)).await;
+  resume();
+  let result = timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+  assert!(result.unwrap_err().contains("timed out"));
+  let reply = timeout(Duration::from_secs(5), f.rpc("resources/read", params)).await.unwrap();
+  assert!(reply["result"]["contents"][0]["blob"].is_string());
+}
+
+#[tokio::test]
 async fn supported_image_originals_keep_their_type_and_bytes() {
   let f = Fixture::start().await;
   let cases: &[(&str, &str, &[u8])] = &[

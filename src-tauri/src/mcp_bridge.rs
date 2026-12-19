@@ -1254,7 +1254,10 @@ pub(crate) async fn handle_local_mcp_http(
       }
     }
   }
-  write_http_response(&mut stream, "200 OK", &reply.to_string()).await.map_err(|e| e.to_string())
+  tokio::time::timeout(MCP_CALL_TIMEOUT, write_http_response(&mut stream, "200 OK", &reply.to_string()))
+    .await
+    .map_err(|_| "MCP response write timed out".to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

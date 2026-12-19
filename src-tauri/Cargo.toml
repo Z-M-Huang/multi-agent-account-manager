@@ -79,4 +79,5 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsA
 wry = { version = "=0.57.2", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"

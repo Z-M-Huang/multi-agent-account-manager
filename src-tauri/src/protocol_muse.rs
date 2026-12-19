@@ -3351,13 +3351,21 @@ fn collect_muse_media_recursive(
       )
       .or(variant_path);
 
-      let url_field = if originals_only {
-        variant_url.clone().or_else(|| url_field.filter(|u| {
+      let (url_field, path_field) = if originals_only && variant_url.is_some() {
+        let daemon = non_empty_json_str(map.get("uri"))
+          .into_iter()
+          .chain(url_field)
+          .chain(path_field)
+          .find(|u| is_muse_daemon_ref_str(u)
+            && normalize_muse_daemon_rel_path(u).is_some_and(|p| p.starts_with("workspace/")));
+        (daemon, None)
+      } else if originals_only {
+        (url_field.filter(|u| {
           u.starts_with("data:") || is_muse_daemon_ref_str(u)
             || (u.starts_with("https://") && u.contains("media_grant="))
-        }))
+        }), path_field)
       } else {
-        url_field
+        (url_field, path_field)
       };
       let mut handled_source = false;
       if let Some(b64) = raw_b64.filter(|_| !originals_only || variant_url.is_none()) {
@@ -7820,6 +7828,9 @@ fn media_turn_originals(history: &Value, node: &str, kind: &str) -> Vec<MuseMedi
       MuseMediaSource::DataUrl(_) => true,
     }
   });
+  // Nested media metadata can emit the same grant again as a standalone original.
+  let fallbacks: HashSet<_> = originals.iter().filter_map(|item| item.fallback_http_url.clone()).collect();
+  originals.retain(|item| !matches!(&item.source, MuseMediaSource::HttpUrl(url) if fallbacks.contains(url)));
   originals.truncate(10);
   originals
 }
@@ -8575,6 +8586,38 @@ mod tests {
     assert_eq!(decode_studio_inline(payload, 3), Err("too_large"));
     assert_eq!(decode_studio_inline("YQ==", 0), Err("too_large"));
     assert_eq!(decode_studio_inline("?", 4), Err("original_missing"));
+  }
+
+  #[test]
+  fn media_turn_prefers_daemon_with_one_original_fallback() {
+    let grant = "https://cdn.example.org/original.mp4?media_grant=fixture";
+    for source in ["uri", "video_path"] {
+      let history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"role":"assistant","resources":[{
+          "kind":"video", (source):"sandbox://workspace/output/shot.mp4",
+          "url":"https://cdn.example.org/preview.mp4",
+          "metadata":{"media":{"mime_type":"video/mp4","variants":{
+            "original":grant,"thumbnail":"https://cdn.example.org/thumb.jpg"
+          }}}
+        }]}
+      ]});
+      let items = media_turn_originals(&history, "target", "video");
+      assert_eq!(items.len(), 1);
+      assert!(matches!(&items[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/output/shot.mp4"));
+      assert_eq!(items[0].fallback_http_url.as_deref(), Some(grant));
+    }
+    let mut history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","resources":[{"type":"video","variants":{
+        "original":grant,"thumbnail":"https://cdn.example.org/thumb.mp4"
+      }}]}
+    ]});
+    let items = media_turn_originals(&history, "target", "video");
+    assert_eq!(items.len(), 1);
+    assert!(matches!(&items[0].source, MuseMediaSource::HttpUrl(u) if u == grant));
+    history["messages"][1]["resources"][0]["variants"]["original"] = Value::Null;
+    assert!(media_turn_originals(&history, "target", "video").is_empty());
   }
 
   #[test]
