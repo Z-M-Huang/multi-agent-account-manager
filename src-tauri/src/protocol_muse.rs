@@ -3675,7 +3675,7 @@ fn collect_muse_media_recursive(
             continue;
           }
           let Some(text) = map.get(key).and_then(Value::as_str) else { continue };
-          for cand in collect_muse_bracket_media_tags(text) {
+          for cand in collect_muse_bracket_media_tags(text).into_iter().chain(collect_markdown_relative_daemon_images(text)) {
             if matches!(&cand.source, MuseMediaSource::DaemonPath(path)
               if path.starts_with("workspace/") && !previews.contains(path))
             {
@@ -8633,8 +8633,9 @@ async fn collect_studio_media_items(
   candidates: &[MuseMediaCandidate],
   allow_thumbnail_fallback: bool,
   max_media_bytes: usize,
+  out: &mut Vec<MuseStudioMediaItem>,
 ) -> Vec<MuseStudioMediaItem> {
-  let mut out = Vec::with_capacity(candidates.len());
+  out.reserve(candidates.len());
   for cand in candidates {
     out.push(
       resolve_studio_single_candidate(
@@ -8648,7 +8649,7 @@ async fn collect_studio_media_items(
       .await,
     );
   }
-  out
+  std::mem::take(out)
 }
 
 fn collect_studio_candidates_and_text_from_entries(
@@ -8883,6 +8884,7 @@ where
         &filtered_cands,
         params.allow_thumbnail_fallback,
         params.max_media_bytes,
+        &mut Vec::new(),
       )
       .await;
       MuseStudioOutcome::Completed {
@@ -9051,6 +9053,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
         &filtered_cands,
         allow_thumbnail_fallback,
         max_media_bytes,
+        &mut Vec::new(),
       )
       .await;
       MuseStudioOutcome::Completed {
@@ -9097,6 +9100,8 @@ struct MuseCompletion {
 pub(crate) struct MuseMediaPoll {
   stream_completion: Option<MuseCompletion>,
   deferred: Vec<MuseMediaCandidate>,
+  // Completed items must survive cancellation of a later download at the retrieval deadline.
+  pub partial: Vec<MuseStudioMediaItem>,
   pub root_message_complete: bool,
   activity_pending: bool,
   root_agent_id: Option<String>,
@@ -9332,6 +9337,7 @@ async fn sync_studio_inner(
       }
       let cached = original.as_ref().is_some_and(|(_, poll)| has_user_entry && poll.confirmed() && !poll.downloaded.is_empty());
       if !text.trim().is_empty() || !filtered_cands.is_empty() || cached {
+        let mut studio_items = Vec::new();
         let media = collect_studio_media_items(
           &mut conn,
           proxy_url,
@@ -9339,6 +9345,7 @@ async fn sync_studio_inner(
           &filtered_cands,
           allow_thumbnail_fallback,
           max_media_bytes,
+          original.as_mut().map_or(&mut studio_items, |(_, poll)| &mut poll.partial),
         )
         .await;
         if let Some((_, poll)) = original {
@@ -10648,6 +10655,21 @@ mod tests {
     assert!(matches!(&items[0].source, MuseMediaSource::HttpUrl(u) if u == grant));
     history["messages"][1]["resources"][0]["variants"]["original"] = Value::Null;
     assert!(media_turn_originals(&history, "target", "video").is_empty());
+  }
+
+  #[test]
+  fn media_turn_recovers_only_original_workspace_markdown_links() {
+    let history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"event":"message.assistant","payload":{"content":[
+        {"type":"text","text":"[clip](sandbox://workspace/output/clip.mp4)"},
+        {"type":"text","text":"[upload](workspace/user/files/input.mp4) [preview](sandbox://workspace/thumb.mp4)"},
+        {"type":"text","text":"[external](https://example.org/other.mp4) [other](sandbox://other/file.mp4)"}
+      ],"variants":{"thumbnail":"workspace/thumb.mp4"}}}
+    ]});
+    let files = media_download_candidates(&history, "target", "video", &mut MuseMediaPoll::default());
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].dedup_key, "daemon:workspace/output/clip.mp4");
   }
 
   #[test]

@@ -181,6 +181,42 @@ async fn supported_image_originals_keep_their_type_and_bytes() {
 }
 
 #[tokio::test]
+async fn muse_timeout_keeps_the_first_download_available() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  let f = Fixture::start().await;
+  let input = serde_json::from_value(prompt("muse", "video")).unwrap();
+  let (mut job, _) = f.media.reserve(&f.access, &input).await.unwrap();
+  job.update(&f.media.manager, "processing", None).await.unwrap();
+  let mut poll = muse::MuseMediaPoll::default();
+  let first = b"\0\0\0\x10ftypisom\0\0\0\0";
+  let (mut writer, mut reader) = tokio::io::duplex(64);
+  writer.write_all(first).await.unwrap();
+  let outcome = tokio::time::timeout(std::time::Duration::from_millis(20), async {
+    for _ in 0..2 {
+      let mut bytes = vec![0; first.len()];
+      reader.read_exact(&mut bytes).await.unwrap();
+      poll.partial.push(muse::MuseStudioMediaItem {
+        kind: "video".into(), bytes: Some(bytes), name: None, mime_type: None,
+        remote_path: None, remote_url: None, download_error: None,
+      });
+    }
+    unreachable!()
+  }).await;
+  let result = f.media.finish_muse_poll(&mut job, f.root.path(), "video", &mut poll, outcome).await;
+  assert_eq!(result.unwrap_err(), "original_timeout");
+  assert_eq!(job.status, "retrieving");
+  assert!(poll.partial.is_empty());
+  job.update(&f.media.manager, "completed", Some("original_timeout")).await.unwrap();
+  let status = f.media.status(&f.access, &job.id).await.unwrap();
+  assert_eq!(status["error"], "original_timeout");
+  assert_eq!(status["files"].as_array().unwrap().len(), 1);
+  let file = &job.files[0];
+  assert_eq!(file.sha256, sha256_hex_bytes(first));
+  let response = f.get(&format!("/v1/files/{}/content", file.id)).send().await.unwrap();
+  assert_eq!(response.bytes().await.unwrap().as_ref(), first);
+}
+
+#[tokio::test]
 async fn muse_partial_originals_survive_failed_polls_and_identical_later_outputs() {
   let f = Fixture::start().await;
   let first = b"\x89PNG\r\n\x1a\nfirst".to_vec();

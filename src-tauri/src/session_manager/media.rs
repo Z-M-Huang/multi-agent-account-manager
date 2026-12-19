@@ -528,6 +528,25 @@ impl Media {
     failure.map_or(Ok(()), Err)
   }
 
+  async fn finish_muse_poll(
+    &self,
+    job: &mut Receipt,
+    root: &Path,
+    kind: &str,
+    poll: &mut muse::MuseMediaPoll,
+    outcome: std::result::Result<MuseStudioOutcome, tokio::time::error::Elapsed>,
+  ) -> Result<MuseStudioOutcome> {
+    if let Ok(outcome) = outcome {
+      return Ok(outcome);
+    }
+    let outputs: Vec<_> = poll.partial.drain(..).filter_map(|item| item.bytes.map(Ok)).collect();
+    if !outputs.is_empty() {
+      job.update(&self.manager, "retrieving", None).await?;
+      self.cache_originals(job, root.into(), kind.into(), outputs).await?;
+    }
+    Err("original_timeout")
+  }
+
   async fn cache_muse_snapshot(
     &self,
     job: &mut Receipt,
@@ -629,9 +648,8 @@ impl Media {
     for attempt in 1..=120 {
       let outcome =
         tokio::time::timeout_at(deadline, muse::read_media_turn(proxy, cookie, &session, &node, &input.kind, &mut poll))
-          .await
-          .map_err(|_| "original_timeout")?;
-      match outcome {
+          .await;
+      match self.finish_muse_poll(job, root, &input.kind, &mut poll, outcome).await? {
         MuseStudioOutcome::Completed { media, .. } => {
           if job.status != "retrieving" {
             job.update(&self.manager, "retrieving", None).await?;
