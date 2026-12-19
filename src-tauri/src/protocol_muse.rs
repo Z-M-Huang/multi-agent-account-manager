@@ -3403,7 +3403,11 @@ fn extract_variants_from_media_obj(v: &Value, originals_only: bool) -> (Option<S
 fn muse_declares_preview(map: &serde_json::Map<String, Value>, url: &str) -> bool {
   let matches = |variants: &Value| {
     ["thumbnail", "preview"].iter().any(|key| {
-      variants.get(*key).and_then(Value::as_str).is_some_and(|v| v.trim() == url)
+      variants.get(*key).and_then(Value::as_str).is_some_and(|preview| {
+        preview.trim() == url || normalize_muse_daemon_rel_path(preview)
+          .filter(|path| path.starts_with("workspace/"))
+          .is_some_and(|path| normalize_muse_daemon_rel_path(url).as_ref() == Some(&path))
+      })
     })
   };
   map.get("variants").is_some_and(matches) || ["media", "metadata"].iter().any(|key| {
@@ -9139,12 +9143,13 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     collect_muse_media_recursive(entry, true, true, 0, &mut candidates, &mut seen);
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
+    let tool_message = matches!(event, "message.part" | "message.tool");
     if let Some(completion) = &poll.stream_completion {
       // Without comparable sequence numbers, the first correlated page bounds replayed progress and activity.
       let replayed = completion.seq.zip(entry.get("seq").and_then(Value::as_i64))
         .map_or_else(
           || index < completion.history_len.unwrap_or_default()
-            && (event == "agent.status" || muse_incremental_progress(event)),
+            && (event == "agent.status" || tool_message || muse_incremental_progress(event)),
           |(done, seq)| seq <= done,
         );
       if replayed {
@@ -9159,7 +9164,7 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
       poll.activity_pending = muse_activity_pending(&code, count);
     } else if root && event != "delta.message_done" && muse_incremental_progress(event) {
       poll.root_message_complete = false;
-    } else if root && matches!(event, "message.part" | "message.tool") {
+    } else if root && tool_message {
       if muse_message_done_has_pending_work(payload) {
         poll.root_message_complete = false;
       }
@@ -10329,6 +10334,30 @@ mod tests {
   }
 
   #[test]
+  fn media_replay_ignores_old_tool_messages_but_honors_new_work() {
+    for event in ["message.part", "message.tool"] {
+      let mut state = waiting_stream();
+      apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+      record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+      let mut poll = MuseMediaPoll::default();
+      let _ = muse_stream_output(state, true, Some(("n1", &mut poll)));
+      let running = serde_json::json!({
+        "event":event,"payload":{"content":[{"type":"tool_call","status":"running"}]}
+      });
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"n1"}, running,
+        {"role":"assistant","video_path":"workspace/final.mp4"}
+      ]});
+      for _ in 0..2 {
+        assert_eq!(media_download_candidates(&history, "n1", "video", &mut poll).len(), 1);
+      }
+      history["messages"].as_array_mut().unwrap().push(running);
+      assert!(media_download_candidates(&history, "n1", "video", &mut poll).is_empty());
+      assert!(!poll.confirmed());
+    }
+  }
+
+  #[test]
   fn media_recovery_waits_for_new_root_progress_after_an_early_output() {
     for event in ["delta.message_start", "delta.text_append"] {
       let mut history = serde_json::json!({"messages":[
@@ -10496,6 +10525,8 @@ mod tests {
     for resource in [
       serde_json::json!({"type":"image","url":preview,"variants":{"thumbnail":preview}}),
       serde_json::json!({"type":"image","url":raw,"variants":{"thumbnail":raw}}),
+      serde_json::json!({"type":"image","uri":"sandbox://workspace/thumb.png","variants":{"thumbnail":raw}}),
+      serde_json::json!({"type":"image","path":raw,"variants":{"preview":"workspace/thumb.png"}}),
       serde_json::json!({"type":"image","path":raw,"variants":{"preview":raw}}),
       serde_json::json!({"type":"image","image_url":preview,"metadata":{"media":{"variants":{"preview":preview}}}}),
     ] {
