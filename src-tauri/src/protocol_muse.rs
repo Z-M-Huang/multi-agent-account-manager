@@ -4452,6 +4452,19 @@ struct MuseStreamState {
   had_progress_event: bool,
 }
 
+fn record_muse_progress(state: &mut MuseStreamState, ev_low: &str, is_subagent: bool, status_sig_changed: bool) {
+  let message_progress = ev_low.starts_with("delta.")
+    || matches!(ev_low, "message.assistant" | "message.tool" | "message.part")
+    || (ev_low.starts_with("tool.") && !is_muse_terminal_tool_event(ev_low));
+  if message_progress && !is_subagent {
+    state.root_message_complete = false;
+  }
+  if message_progress || ev_low.starts_with("subagent.") || status_sig_changed {
+    state.last_meaningful_event_at = Instant::now();
+    state.had_progress_event = true;
+  }
+}
+
 fn record_muse_root_completion(state: &mut MuseStreamState, payload: &Value) {
   state.saw_message_done = true;
   state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
@@ -4849,18 +4862,7 @@ async fn process_muse_event_line(
       status_sig_changed = true;
     }
   }
-  let is_progress_ev = ev_low.starts_with("delta.")
-    || matches!(ev_low.as_str(), "message.assistant" | "message.tool" | "message.part")
-    || ev_low.starts_with("subagent.")
-    || (ev_low.starts_with("tool.") && !is_muse_terminal_tool_event(&ev_low))
-    || status_sig_changed;
-  if is_progress_ev {
-    if ev_name != "agent.status" {
-      state.root_message_complete = false;
-    }
-    state.last_meaningful_event_at = Instant::now();
-    state.had_progress_event = true;
-  }
+  record_muse_progress(state, &ev_low, is_subagent, status_sig_changed);
   if !is_subagent {
     record_muse_event_message_id(&ev, payload, &mut state.seen_message_ids);
     if state.root_agent_id.is_none()
@@ -7861,6 +7863,8 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
       } else if status.is_some() || reason.is_some() {
         terminal = matches!(status, Some("completed" | "done" | "finished"))
           || matches!(reason, Some("end_turn" | "stop"));
+      } else if event == "delta.message_done" {
+        terminal = true;
       }
     }
     collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
@@ -8362,6 +8366,20 @@ mod tests {
   }
 
   #[test]
+  fn media_completion_ignores_subagent_progress_until_root_resumes() {
+    let mut state = waiting_stream();
+    record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+    record_muse_progress(&mut state, "delta.message_done", true, false);
+    record_muse_progress(&mut state, "subagent.completed", false, false);
+    assert!(state.had_progress_event);
+    assert!(!muse_media_turn_complete(&state));
+    apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle","count":0}));
+    assert!(muse_media_turn_complete(&state));
+    record_muse_progress(&mut state, "delta.message_start", false, false);
+    assert!(!muse_media_turn_complete(&state));
+  }
+
+  #[test]
   fn media_completion_reconciles_idle_after_root_message() {
     for (reason, idle, complete) in [("tool_use", true, false), ("end_turn", false, false), ("end_turn", true, true)] {
       let mut state = waiting_stream();
@@ -8712,6 +8730,25 @@ mod tests {
     assert!(matches!(&files[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/target.mp4"));
     assert!(media_turn_snapshot(&full, "missing", "video", &mut poll).is_empty());
     assert_eq!(poll.history_limit, Some(240));
+  }
+
+  #[test]
+  fn media_completion_accepts_only_root_done_without_pending_work() {
+    for (payload, confirmed) in [
+      (serde_json::json!({"stream_lane":"subagent"}), false),
+      (serde_json::json!({"stop_reason":"tool_use"}), false),
+      (serde_json::json!({"placeholders":[{"status":"generating"}]}), false),
+      (serde_json::json!({}), true),
+    ] {
+      let history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"event":"delta.message_done","payload":payload},
+        {"role":"assistant","video_path":"workspace/later.mp4"}
+      ]});
+      let mut poll = MuseMediaPoll::default();
+      assert_eq!(media_turn_snapshot(&history, "target", "video", &mut poll).len(), 1);
+      assert_eq!(poll.confirmed, confirmed);
+    }
   }
 
   #[test]
