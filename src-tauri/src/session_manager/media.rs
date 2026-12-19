@@ -551,6 +551,7 @@ impl Media {
     cookie: &str,
     session: &str,
     mut approval: DirectApprovalRequest,
+    (node, poll): muse::MuseMediaResume<'_>,
     seen: &mut HashSet<String>,
   ) -> Result<()> {
     loop {
@@ -567,11 +568,10 @@ impl Media {
       // Keep one approval budget across stream resumes and delayed history polls.
       match Box::pin(self.manager.resolve_muse_approval_with_tracking(
         account, proxy, cookie, Some(session), id, &decision, approval.message_revision,
-        approval.allow_always_scope.as_deref(), None, false,
+        approval.allow_always_scope.as_deref(), None, false, Some((node, poll)),
       )).await {
         ProtocolOutcome::NeedsApproval { approval: next, .. } => approval = next,
         ProtocolOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
-        // Only the original turn's history can confirm completion after a resume.
         ProtocolOutcome::Ok(_) | ProtocolOutcome::FallbackWebView(_) => return Ok(()),
       }
     }
@@ -621,7 +621,7 @@ impl Media {
       MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
       MuseStudioOutcome::NeedsApproval { session_id, approval, .. } => {
         tokio::time::timeout_at(deadline, self.resume_muse_approval(
-          &job.account, proxy, cookie, &session_id, approval, &mut seen,
+          &job.account, proxy, cookie, &session_id, approval, (&node, &mut poll), &mut seen,
         )).await.map_err(|_| "original_timeout")??;
         session_id
       }
@@ -656,7 +656,7 @@ impl Media {
         MuseStudioOutcome::NeedsApproval { approval, .. } => {
           poll.root_message_complete = false;
           tokio::time::timeout_at(deadline, self.resume_muse_approval(
-            &job.account, proxy, cookie, &session, approval, &mut seen,
+            &job.account, proxy, cookie, &session, approval, (&node, &mut poll), &mut seen,
           )).await.map_err(|_| "original_timeout")??;
         }
         MuseStudioOutcome::FailedBeforeSubmit(_) => return Err("provider_failed"),

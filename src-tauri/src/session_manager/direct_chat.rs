@@ -3947,6 +3947,7 @@ impl SessionManager {
                 approval.allow_always_scope.as_deref(),
                 Some(prog_tx.clone()),
                 !is_negative_approval_decision(&clean_decision),
+                None,
               )
               .await
           } else {
@@ -4403,6 +4404,7 @@ impl SessionManager {
           approval.allow_always_scope.as_deref(),
           Some(prog_tx.clone()),
           !is_negative_approval_decision(&clean_decision),
+          None,
         ))
         .await
       } else {

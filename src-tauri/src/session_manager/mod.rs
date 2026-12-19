@@ -999,6 +999,7 @@ pub(crate) async fn auto_resolve_protocol_approvals(
         Some(&seen_ids),
         step_tx,
         Some(&inline_aa),
+        None,
       ))
       .await
     } else {
@@ -1565,6 +1566,7 @@ impl SessionManager {
     allow_always_scope: Option<&str>,
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     allow_inline_auto: bool,
+    media_resume: Option<crate::protocol_muse::MuseMediaResume<'_>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
@@ -1588,6 +1590,7 @@ impl SessionManager {
       None,
       progress_tx,
       allow_inline_auto.then_some(&muse_auto),
+      media_resume,
     ))
     .await;
     drop(_in_flight_guard);

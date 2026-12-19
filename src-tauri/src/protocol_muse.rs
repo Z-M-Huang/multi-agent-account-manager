@@ -4725,12 +4725,17 @@ fn muse_history_entries_after_seq<'a>(hist_val: &'a Value, min_seq: i64) -> Vec<
     .collect()
 }
 
-fn muse_history_latest_meta(hist_val: &Value) -> (Option<i64>, Option<String>) {
+fn muse_history_latest_meta(hist_val: &Value, media_node: Option<&str>) -> (Option<i64>, Option<String>) {
   let entries = muse_history_entries_sorted(hist_val);
   let max_seq = entries
     .iter()
     .filter_map(|e| e.get("seq").and_then(Value::as_i64))
     .max();
+  if let Some(node) = media_node {
+    let matched = entries.iter().rev().find(|e| history_entry_role(e) == "user")
+      .filter(|e| muse_user_matches(e, node));
+    return (max_seq, matched.map(|_| node.to_owned()));
+  }
   let last_user_node = entries.iter().rev().find_map(|e| {
     if history_entry_role(e) != "user" {
       return None;
@@ -4948,11 +4953,21 @@ fn record_muse_root_completion(state: &mut MuseStreamState, payload: &Value) {
   state.root_message_complete = !muse_message_done_has_pending_work(payload);
 }
 
+pub(crate) type MuseMediaResume<'a> = (&'a str, &'a mut MuseMediaPoll);
+
 fn muse_stream_output(
   state: MuseStreamState,
   require_terminal: bool,
+  media_resume: Option<MuseMediaResume<'_>>,
 ) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
-  let outcome = if require_terminal && !muse_media_turn_complete(&state) {
+  let terminal = muse_media_turn_complete(&state);
+  if let Some((node, poll)) = media_resume {
+    if terminal && !node.is_empty() && state.sent_node_id == node {
+      poll.root_message_complete = true;
+      poll.activity_pending = false;
+    }
+  }
+  let outcome = if require_terminal && !terminal {
     ProtocolOutcome::FallbackWebView("Muse 媒体任务尚未确认完成".to_string())
   } else {
     ProtocolOutcome::Ok(ProtocolReply {
@@ -6146,6 +6161,7 @@ async fn stream_muse_reply_core(
     expected_media_kind,
     None,
     false,
+    None,
   ))
   .await
 }
@@ -6167,6 +6183,7 @@ async fn stream_muse_reply_core_ext(
   expected_media_kind: Option<&str>,
   baseline_history_seq: Option<i64>,
   post_deny_resume: bool,
+  media_resume: Option<MuseMediaResume<'_>>,
 ) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(hard_timeout_secs.max(60));
@@ -6317,7 +6334,7 @@ async fn stream_muse_reply_core_ext(
             state.reply_text.len(),
             state.media.len()
           );
-          return muse_stream_output(state, require_terminal);
+          return muse_stream_output(state, require_terminal, media_resume);
         }
         state.settle_deadline = None;
       }
@@ -6561,7 +6578,7 @@ async fn stream_muse_reply_core_ext(
             state.reply_text.len(),
             state.media.len()
           );
-          return muse_stream_output(state, require_terminal);
+          return muse_stream_output(state, require_terminal, media_resume);
         }
         if let Some(sd) = state.settle_deadline {
           if tokio::time::Instant::now() >= sd {
@@ -6599,7 +6616,7 @@ async fn stream_muse_reply_core_ext(
                 state.reply_text.len(),
                 state.media.len()
               );
-              return muse_stream_output(state, require_terminal);
+              return muse_stream_output(state, require_terminal, media_resume);
             }
             state.settle_deadline = None;
           }
@@ -6993,7 +7010,9 @@ async fn stream_muse_reply_core_ext(
       state.reply_text.len(),
       state.media.len()
     );
-    muse_stream_output(state, require_terminal)
+    muse_stream_output(state, require_terminal, media_resume)
+  } else if media_resume.is_some() && muse_media_turn_complete(&state) && !state.saw_unmatched_approval_signal {
+    muse_stream_output(state, require_terminal, media_resume)
   } else if state.post_deny_resume {
     (
       ProtocolOutcome::Ok(ProtocolReply {
@@ -7865,6 +7884,7 @@ pub async fn resolve_approval_and_resume_in_session(
     extra_ignored_ids,
     progress_tx,
     None,
+    None,
   )
   .await
 }
@@ -7881,6 +7901,7 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   extra_ignored_ids: Option<&HashSet<String>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  media_resume: Option<MuseMediaResume<'_>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -7915,7 +7936,9 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
     .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(6))
     .await
   {
-    Ok((st, val)) if (200..300).contains(&st) => muse_history_latest_meta(&val),
+    Ok((st, val)) if (200..300).contains(&st) => {
+      muse_history_latest_meta(&val, media_resume.as_ref().map(|(node, _)| *node))
+    }
     _ => (None, None),
   };
 
@@ -7974,6 +7997,7 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
     None,
     baseline_seq,
     is_muse_negative_decision(decision),
+    media_resume,
   ))
   .await
   .0;
@@ -9613,7 +9637,42 @@ mod tests {
       if idle {
         apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle","count":0}));
       }
-      assert_eq!(matches!(muse_stream_output(state, true).0, ProtocolOutcome::Ok(_)), complete);
+      assert_eq!(matches!(muse_stream_output(state, true, None).0, ProtocolOutcome::Ok(_)), complete);
+    }
+  }
+
+  #[test]
+  fn media_resume_preserves_only_correlated_terminal_evidence_for_statusless_files() {
+    let history = serde_json::json!({"messages":[
+      {"role":"user","node_id":"target"},
+      {"role":"assistant","video_path":"workspace/late.mp4"}
+    ]});
+    for (node, done, expected) in [
+      (Some("target"), true, true),
+      (Some("target"), false, false),
+      (Some("other"), true, false),
+      (None, true, false),
+    ] {
+      let mut state = waiting_stream();
+      let baseline = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"role":"user","node_id":"server-node","client_node_id":node}
+      ]});
+      state.sent_node_id = muse_history_latest_meta(&baseline, Some("target")).1.unwrap_or_default();
+      if !done {
+        state.reply_text = "Partial output".into();
+      }
+      apply_root_agent_status_update(&mut state, &serde_json::json!({"activity_code":"idle"}));
+      record_muse_progress(&mut state, "delta.message_start", false, false);
+      if done {
+        record_muse_root_completion(&mut state, &serde_json::json!({"stop_reason":"end_turn"}));
+      }
+      let mut poll = MuseMediaPoll::default();
+      let (outcome, _) = muse_stream_output(state, false, Some(("target", &mut poll)));
+      assert!(matches!(outcome, ProtocolOutcome::Ok(_)));
+      let files = media_turn_snapshot(&history, "target", "video", &mut poll);
+      assert_eq!(files.len(), 1);
+      assert_eq!(poll.confirmed(), expected);
     }
   }
 
@@ -9628,15 +9687,15 @@ mod tests {
       state
     };
     assert!(muse_state_has_output(&partial()));
-    assert!(matches!(muse_stream_output(partial(), true).0, ProtocolOutcome::FallbackWebView(_)));
-    assert!(matches!(muse_stream_output(partial(), false).0, ProtocolOutcome::Ok(_)));
+    assert!(matches!(muse_stream_output(partial(), true, None).0, ProtocolOutcome::FallbackWebView(_)));
+    assert!(matches!(muse_stream_output(partial(), false, None).0, ProtocolOutcome::Ok(_)));
 
     let mut pending = partial();
     record_muse_root_completion(&mut pending, &serde_json::json!({"stop_reason":"tool_use"}));
-    assert!(matches!(muse_stream_output(pending, true).0, ProtocolOutcome::FallbackWebView(_)));
+    assert!(matches!(muse_stream_output(pending, true, None).0, ProtocolOutcome::FallbackWebView(_)));
     let mut done = partial();
     record_muse_root_completion(&mut done, &serde_json::json!({"stop_reason":"end_turn"}));
-    assert!(matches!(muse_stream_output(done, true).0, ProtocolOutcome::Ok(_)));
+    assert!(matches!(muse_stream_output(done, true, None).0, ProtocolOutcome::Ok(_)));
   }
 
   #[test]

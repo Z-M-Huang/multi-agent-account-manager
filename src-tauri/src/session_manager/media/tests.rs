@@ -1034,7 +1034,8 @@ async fn muse_media_approval_uses_global_policy_and_keeps_the_receipt() {
   job.update(&f.media.manager, "processing", None).await.unwrap();
   let manager = &f.media.manager;
   let resume = async |approval, seen: &mut HashSet<String>| {
-    f.media.resume_muse_approval(&job.account, None, "", "session-1", approval, seen).await
+    let mut poll = muse::MuseMediaPoll::default();
+    f.media.resume_muse_approval(&job.account, None, "", "session-1", approval, ("node", &mut poll), seen).await
   };
   manager.auto_approve.store(false, Ordering::SeqCst);
   assert_eq!(resume(muse_approval(), &mut HashSet::new()).await, Err("approval_required"));
