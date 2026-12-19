@@ -9003,7 +9003,6 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
   };
   let mut candidates = Vec::new();
   let mut seen = HashMap::new();
-  let mut terminal = false;
   for entry in entries {
     if muse_origin(entry).is_some_and(|id| id != node)
       || muse_field(entry, "reply_to_message_id").is_some_and(|parent| {
@@ -9020,17 +9019,16 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
       let status = muse_field(entry, "status");
       let reason = muse_field(entry, "stop_reason").or_else(|| muse_field(entry, "finish_reason"));
       if muse_message_done_has_pending_work(payload) {
-        terminal = false;
+        poll.confirmed = false;
       } else if status.is_some() || reason.is_some() {
-        terminal = matches!(status, Some("completed" | "done" | "finished"))
+        poll.confirmed = matches!(status, Some("completed" | "done" | "finished"))
           || matches!(reason, Some("end_turn" | "stop"));
       } else if event == "delta.message_done" {
-        terminal = true;
+        poll.confirmed = true;
       }
     }
     collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
   }
-  poll.confirmed |= terminal;
   let mut originals = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
   originals.retain_mut(|item| {
     item.fallback_http_url = item.fallback_http_url.take().filter(|u| u.starts_with("https://"));
@@ -9947,18 +9945,27 @@ mod tests {
     let files = media_turn_snapshot(&history, "target", "video", &mut poll);
     assert_eq!(files.len(), 1);
     assert!(poll.confirmed);
+    history["messages"][1]["status"] = Value::Null;
+    media_turn_snapshot(&history, "target", "video", &mut poll);
+    assert!(poll.confirmed);
     history["messages"][2]["placeholders"] = serde_json::json!([{"status":"generating"}]);
-    let mut pending = MuseMediaPoll::default();
-    media_turn_snapshot(&history, "target", "video", &mut pending);
-    assert!(!pending.confirmed);
+    media_turn_snapshot(&history, "target", "video", &mut poll);
+    assert!(!poll.confirmed);
+    history["messages"][1]["status"] = serde_json::json!("completed");
     history["messages"][2]["placeholders"] = serde_json::json!([]);
     history["messages"][2]["content"] = serde_json::json!([{"type":"tool_call","status":"running"}]);
-    let files = media_turn_snapshot(&history, "target", "video", &mut pending);
+    let files = media_turn_snapshot(&history, "target", "video", &mut poll);
     assert_eq!(files.len(), 1);
-    assert!(!pending.confirmed);
+    assert!(!poll.confirmed);
+    poll.downloaded.insert(files[0].dedup_key.clone());
     history["messages"][2]["content"][0]["status"] = serde_json::json!("completed");
-    media_turn_snapshot(&history, "target", "video", &mut pending);
-    assert!(pending.confirmed);
+    history["messages"][2]["attachments"].as_array_mut().unwrap().push(serde_json::json!({
+      "video_path":"workspace/final.mp4"
+    }));
+    let later = media_turn_snapshot(&history, "target", "video", &mut poll);
+    assert_eq!(later.len(), 1);
+    assert!(matches!(&later[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/final.mp4"));
+    assert!(poll.confirmed);
   }
 
   #[test]
