@@ -610,7 +610,7 @@ impl Media {
     let mut seen = HashSet::new();
     let session = match outcome {
       MuseStudioOutcome::Completed { session_id, .. } => {
-        poll.confirmed = true;
+        poll.root_message_complete = true;
         job.update(&self.manager, "retrieving", None).await?;
         session_id
       }
@@ -645,7 +645,7 @@ impl Media {
               m.bytes.ok_or(reason)
             })
             .collect();
-          match self.cache_muse_snapshot(job, root, &input.kind, outputs, poll.confirmed).await {
+          match self.cache_muse_snapshot(job, root, &input.kind, outputs, poll.confirmed()).await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err("original_missing") if attempt < 120 && job.files.len() < 10 => {}
@@ -654,7 +654,7 @@ impl Media {
         }
         MuseStudioOutcome::NeedsAuth(_) => return Err("provider_auth_required"),
         MuseStudioOutcome::NeedsApproval { approval, .. } => {
-          poll.confirmed = false;
+          poll.root_message_complete = false;
           tokio::time::timeout_at(deadline, self.resume_muse_approval(
             &job.account, proxy, cookie, &session, approval, &mut seen,
           )).await.map_err(|_| "original_timeout")??;

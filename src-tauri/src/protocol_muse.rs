@@ -1209,7 +1209,38 @@ enum MuseStreamEvent {
   },
 }
 
+enum MuseMediaSend {
+  Inactive,
+  Pending(u64),
+  Rejected(u64),
+}
+
+impl MuseMediaSend {
+  fn response(&mut self, stream_id: u64, status: u64) {
+    if matches!(self, Self::Pending(id) if *id == stream_id) {
+      *self = match status {
+        400 | 401 | 403 | 404 | 422 | 429 => Self::Rejected(status),
+        _ => Self::Inactive,
+      };
+    }
+  }
+
+  async fn rejection(&self, checkpoint: SubmissionCheckpoint<'_, bool>) -> Option<MuseStudioOutcome> {
+    let Self::Rejected(status) = self else { return None };
+    if let Err(error) = checkpoint(false).await {
+      return Some(MuseStudioOutcome::FailedBeforeSubmit(error));
+    }
+    let message = format!("Muse chat.stream 返回 HTTP {status}");
+    Some(if matches!(status, 401 | 403) {
+      MuseStudioOutcome::NeedsAuth(message)
+    } else {
+      MuseStudioOutcome::FailedBeforeSubmit(message)
+    })
+  }
+}
+
 struct MuseNoiseConn {
+  media_send: MuseMediaSend,
   ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
   transport: snow::StatelessTransportState,
   send_nonce: u64,
@@ -1343,6 +1374,8 @@ impl MuseNoiseConn {
             .map(|b| b.to_vec())
             .unwrap_or_default();
           let end_body = pb_get(&rf, 4).and_then(|b| b.int).unwrap_or(0) != 0;
+          // An interleaved approval or history read can consume the chat response first.
+          self.media_send.response(stream_id, status);
           return Ok(MuseStreamEvent::Response {
             stream_id,
             status,
@@ -2847,6 +2880,7 @@ async fn connect_muse_noise_with_refresh(
   };
 
   ProtocolOutcome::Ok(MuseNoiseConn {
+    media_send: MuseMediaSend::Inactive,
     ws,
     transport,
     send_nonce: 0,
@@ -5104,8 +5138,27 @@ fn append_muse_bubble_text(
   true
 }
 
-fn apply_root_agent_status_update(state: &mut MuseStreamState, payload: &Value) -> String {
-  state.active_subagent_count = payload
+fn muse_agent_id<'a>(entry: &'a Value, payload: &'a Value) -> Option<&'a str> {
+  payload
+    .get("agent_id")
+    .or_else(|| entry.get("agent_id"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+}
+
+fn muse_root_event(root: &mut Option<String>, event: &str, agent: Option<&str>, subagent: bool) -> bool {
+  if subagent {
+    return false;
+  }
+  if root.is_none() && matches!(event, "delta.message_start" | "delta.message_done" | "agent.status" | "message.assistant") {
+    *root = agent.map(ToString::to_string);
+  }
+  root.as_deref().zip(agent).is_none_or(|(a, b)| a == b)
+}
+
+fn muse_agent_activity(payload: &Value) -> (String, u64) {
+  let count = payload
     .get("count")
     .or_else(|| payload.get("subagent_count"))
     .and_then(|v| v.as_u64())
@@ -5119,14 +5172,22 @@ fn apply_root_agent_status_update(state: &mut MuseStreamState, payload: &Value) 
     .and_then(|v| v.as_str())
     .map(|s| s.trim().to_ascii_lowercase())
     .unwrap_or_default();
+  (code, count)
+}
+
+fn apply_root_agent_status_update(state: &mut MuseStreamState, payload: &Value) -> String {
+  let (code, count) = muse_agent_activity(payload);
+  state.active_subagent_count = count;
   state.last_activity_code = code.clone();
   code
 }
 
+fn muse_activity_pending(code: &str, count: u64) -> bool {
+  count > 0 || is_muse_waiting_activity(code)
+}
+
 fn muse_media_turn_complete(state: &MuseStreamState) -> bool {
-  state.root_message_complete
-    && state.active_subagent_count == 0
-    && !is_muse_waiting_activity(&state.last_activity_code)
+  state.root_message_complete && !muse_activity_pending(&state.last_activity_code, state.active_subagent_count)
 }
 
 pub struct MuseInlineAutoApprove<'a> {
@@ -5279,28 +5340,10 @@ async fn process_muse_event_line(
       return None;
     }
   }
-  let ev_agent_id_opt = payload
-    .get("agent_id")
-    .or_else(|| ev.get("agent_id"))
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
+  let ev_agent_id_opt = muse_agent_id(&ev, payload);
   let mut status_sig_changed = false;
   if ev_low == "agent.status" {
-    let status_code = payload
-      .get("activity_code")
-      .or_else(|| payload.get("status"))
-      .or_else(|| payload.get("state"))
-      .or_else(|| payload.get("phase"))
-      .or_else(|| payload.get("activity"))
-      .and_then(|v| v.as_str())
-      .map(|s| s.trim().to_ascii_lowercase())
-      .unwrap_or_default();
-    let count = payload
-      .get("count")
-      .or_else(|| payload.get("subagent_count"))
-      .and_then(|v| v.as_u64())
-      .unwrap_or(0);
+    let (status_code, count) = muse_agent_activity(payload);
     let sig = (ev_agent_id_opt.map(ToString::to_string), status_code, count);
     if state.last_status_sig.as_ref() != Some(&sig) {
       state.last_status_sig = Some(sig);
@@ -5310,17 +5353,8 @@ async fn process_muse_event_line(
   record_muse_progress(state, &ev_low, is_subagent, status_sig_changed);
   if !is_subagent {
     record_muse_event_message_id(&ev, payload, &mut state.seen_message_ids);
-    if state.root_agent_id.is_none()
-      && matches!(
-        ev_name,
-        "delta.message_start" | "delta.message_done" | "agent.status" | "message.assistant"
-      )
-    {
-      if let Some(aid) = ev_agent_id_opt {
-        state.root_agent_id = Some(aid.to_string());
-      }
-    }
   }
+  let root = muse_root_event(&mut state.root_agent_id, ev_name, ev_agent_id_opt, is_subagent);
   match ev_name {
     "message.user" => None,
     "delta.message_start" => {
@@ -5379,26 +5413,8 @@ async fn process_muse_event_line(
       None
     }
     "agent.status" => {
-      let ev_agent_id = payload
-        .get("agent_id")
-        .or_else(|| ev.get("agent_id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-      if is_subagent
-        || (state.root_agent_id.is_some()
-          && ev_agent_id.is_some()
-          && state.root_agent_id.as_deref() != ev_agent_id)
-      {
-        let sub_code = payload
-          .get("activity_code")
-          .or_else(|| payload.get("status"))
-          .or_else(|| payload.get("state"))
-          .or_else(|| payload.get("phase"))
-          .or_else(|| payload.get("activity"))
-          .and_then(|v| v.as_str())
-          .map(|s| s.trim().to_ascii_lowercase())
-          .unwrap_or_default();
+      if !root {
+        let (sub_code, _) = muse_agent_activity(payload);
         if is_muse_approval_activity(&sub_code)
           || matches!(sub_code.as_str(), "waiting_for_user" | "waiting_input")
         {
@@ -6219,6 +6235,9 @@ async fn stream_muse_reply_core_ext(
 
   'stream_wait: loop {
     while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
+    if matches!(conn.media_send, MuseMediaSend::Rejected(_)) {
+      break 'stream_wait;
+    }
     if let Some(res) = drain_muse_queued_sub_lines(
       conn,
       proxy_url,
@@ -8630,7 +8649,7 @@ where
   F: FnOnce(String, String) -> Fut,
   Fut: std::future::Future<Output = Result<(), String>>,
 {
-  send_studio_inner(params, progress_tx, on_before_send, false).await
+  send_studio_inner(params, progress_tx, on_before_send, None).await
 }
 
 #[cfg(desktop)]
@@ -8639,14 +8658,14 @@ pub(crate) async fn submit_media_turn(
   checkpoint: SubmissionCheckpoint<'_, bool>,
 ) -> MuseStudioOutcome {
   // Only matching history can establish ownership of the original, including after a stream timeout.
-  send_studio_inner(params, None, |_, _| checkpoint(true), true).await
+  send_studio_inner(params, None, |_, _| checkpoint(true), Some(checkpoint)).await
 }
 
 async fn send_studio_inner<F, Fut>(
   params: MuseStudioSendParams,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   on_before_send: F,
-  defer_download: bool,
+  media_checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> MuseStudioOutcome
 where
   F: FnOnce(String, String) -> Fut,
@@ -8743,6 +8762,10 @@ where
     };
   }
 
+  let defer_download = media_checkpoint.is_some();
+  if defer_download {
+    conn.media_send = MuseMediaSend::Pending(stream_sid);
+  }
   let auto_flag = std::sync::atomic::AtomicBool::new(params.auto_approve);
   let inline_auto = MuseInlineAutoApprove {
     enabled: &auto_flag,
@@ -8766,6 +8789,11 @@ where
   )
   .await;
 
+  if let Some(checkpoint) = media_checkpoint {
+    if let Some(rejection) = conn.media_send.rejection(checkpoint).await {
+      return rejection;
+    }
+  }
   match outcome {
     ProtocolOutcome::Ok(reply) => {
       let filtered_cands = if defer_download {
@@ -8987,12 +9015,18 @@ pub(crate) async fn sync_studio_muse_request_result(
 
 #[derive(Default)]
 pub(crate) struct MuseMediaPoll {
-  pub confirmed: bool,
+  pub root_message_complete: bool,
+  activity_pending: bool,
+  root_agent_id: Option<String>,
   downloaded: HashSet<String>,
   history_limit: Option<usize>,
 }
 
 impl MuseMediaPoll {
+  pub fn confirmed(&self) -> bool {
+    self.root_message_complete && !self.activity_pending
+  }
+
   fn record_download(&mut self, item: &MuseMediaCandidate) {
     self.downloaded.insert(item.dedup_key.clone());
     if let Some(url) = &item.fallback_http_url {
@@ -9022,18 +9056,22 @@ fn media_turn_snapshot(history: &Value, node: &str, kind: &str, poll: &mut MuseM
     }
     let payload = entry.get("payload").unwrap_or(entry);
     let event = muse_event_name(entry);
-    if !is_muse_subagent_event(entry, payload)
-      && (history_entry_role(entry) == "assistant" || event == "delta.message_done")
-    {
+    let root = muse_root_event(
+      &mut poll.root_agent_id, event, muse_agent_id(entry, payload), is_muse_subagent_event(entry, payload),
+    );
+    if root && event == "agent.status" {
+      let (code, count) = muse_agent_activity(payload);
+      poll.activity_pending = muse_activity_pending(&code, count);
+    } else if root && (history_entry_role(entry) == "assistant" || event == "delta.message_done") {
       let status = muse_field(entry, "status");
       let reason = muse_field(entry, "stop_reason").or_else(|| muse_field(entry, "finish_reason"));
       if muse_message_done_has_pending_work(payload) {
-        poll.confirmed = false;
+        poll.root_message_complete = false;
       } else if status.is_some() || reason.is_some() {
-        poll.confirmed = matches!(status, Some("completed" | "done" | "finished"))
+        poll.root_message_complete = matches!(status, Some("completed" | "done" | "finished"))
           || matches!(reason, Some("end_turn" | "stop"));
       } else if event == "delta.message_done" {
-        poll.confirmed = true;
+        poll.root_message_complete = true;
       }
     }
     collect_muse_media_recursive(entry, true, 0, &mut candidates, &mut seen);
@@ -9150,7 +9188,7 @@ async fn sync_studio_inner(
         text = fallback_text;
         filtered_cands = filter_out_muse_uploaded_candidates(fallback_cands, &HashSet::new());
       }
-      let cached = original.as_ref().is_some_and(|(_, poll)| has_user_entry && poll.confirmed && !poll.downloaded.is_empty());
+      let cached = original.as_ref().is_some_and(|(_, poll)| has_user_entry && poll.confirmed() && !poll.downloaded.is_empty());
       if !text.trim().is_empty() || !filtered_cands.is_empty() || cached {
         let media = collect_studio_media_items(
           &mut conn,
@@ -9941,9 +9979,75 @@ mod tests {
     ]});
     let mut poll = MuseMediaPoll::default();
     let files = media_turn_snapshot(&history, "target", "video", &mut poll);
-    assert!(poll.confirmed);
+    assert!(poll.confirmed());
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].dedup_key, "daemon:workspace/right.mp4");
+  }
+
+  #[tokio::test]
+  async fn media_send_clears_only_a_matching_definite_rejection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let started = AtomicBool::new(true);
+    let checkpoint: SubmissionCheckpoint<'_, bool> = &|sending| {
+      started.store(sending, Ordering::Relaxed);
+      Box::pin(async { Ok(()) })
+    };
+    for status in [401, 403, 429] {
+      let mut send = MuseMediaSend::Pending(7);
+      checkpoint(true).await.unwrap();
+      send.response(8, 401);
+      assert!(send.rejection(checkpoint).await.is_none());
+      assert!(started.load(Ordering::Relaxed));
+      send.response(7, status);
+      let result = send.rejection(checkpoint).await.unwrap();
+      if status == 429 {
+        assert!(matches!(result, MuseStudioOutcome::FailedBeforeSubmit(_)));
+      } else {
+        assert!(matches!(result, MuseStudioOutcome::NeedsAuth(_)));
+      }
+      assert!(!started.load(Ordering::Relaxed));
+    }
+    for status in [None, Some(200), Some(408), Some(503)] {
+      let mut send = MuseMediaSend::Pending(7);
+      checkpoint(true).await.unwrap();
+      if let Some(status) = status {
+        send.response(7, status);
+        send.response(7, 429);
+      }
+      assert!(send.rejection(checkpoint).await.is_none());
+      assert!(started.load(Ordering::Relaxed));
+    }
+  }
+
+  #[test]
+  fn media_recovery_waits_for_root_activity_to_clear_across_polls() {
+    for status in [
+      serde_json::json!({"activity_code":"waiting_for_subagents"}),
+      serde_json::json!({"activity_code":"idle","subagent_count":1}),
+    ] {
+      let mut history = serde_json::json!({"messages":[
+        {"role":"user","node_id":"target"},
+        {"event":"agent.status","agent_id":"root","payload":status},
+        {"event":"delta.message_done","payload":{"agent_id":"root","stop_reason":"end_turn"}},
+        {"event":"agent.status","payload":{"stream_lane":"subagent","activity_code":"idle"}},
+        {"event":"agent.status","payload":{"agent_id":"child","activity_code":"idle"}},
+        {"role":"assistant","video_path":"workspace/early.mp4"}
+      ]});
+      let mut poll = MuseMediaPoll::default();
+      let early = media_turn_snapshot(&history, "target", "video", &mut poll);
+      assert_eq!(early.len(), 1);
+      poll.record_download(&early[0]);
+      assert!(!poll.confirmed());
+      history["messages"].as_array_mut().unwrap().swap(1, 2);
+      media_turn_snapshot(&history, "target", "video", &mut poll);
+      assert!(!poll.confirmed());
+      history["messages"][1] = Value::Null;
+      history["messages"][2] = serde_json::json!({"event":"agent.status","payload":{"activity_code":"idle"}});
+      history["messages"][5]["video_path"] = serde_json::json!("workspace/late.mp4");
+      let late = media_turn_snapshot(&history, "target", "video", &mut poll);
+      assert_eq!(late.len(), 1);
+      assert!(poll.confirmed());
+    }
   }
 
   #[test]
@@ -9961,7 +10065,7 @@ mod tests {
       ]});
       let mut poll = MuseMediaPoll::default();
       assert_eq!(media_turn_snapshot(&history, "target", "video", &mut poll).len(), 1);
-      assert_eq!(poll.confirmed, confirmed);
+      assert_eq!(poll.confirmed(), confirmed);
     }
   }
 
@@ -9975,19 +10079,19 @@ mod tests {
     let mut poll = MuseMediaPoll::default();
     let files = media_turn_snapshot(&history, "target", "video", &mut poll);
     assert_eq!(files.len(), 1);
-    assert!(poll.confirmed);
+    assert!(poll.confirmed());
     history["messages"][1]["status"] = Value::Null;
     media_turn_snapshot(&history, "target", "video", &mut poll);
-    assert!(poll.confirmed);
+    assert!(poll.confirmed());
     history["messages"][2]["placeholders"] = serde_json::json!([{"status":"generating"}]);
     media_turn_snapshot(&history, "target", "video", &mut poll);
-    assert!(!poll.confirmed);
+    assert!(!poll.confirmed());
     history["messages"][1]["status"] = serde_json::json!("completed");
     history["messages"][2]["placeholders"] = serde_json::json!([]);
     history["messages"][2]["content"] = serde_json::json!([{"type":"tool_call","status":"running"}]);
     let files = media_turn_snapshot(&history, "target", "video", &mut poll);
     assert_eq!(files.len(), 1);
-    assert!(!poll.confirmed);
+    assert!(!poll.confirmed());
     poll.downloaded.insert(files[0].dedup_key.clone());
     history["messages"][2]["content"][0]["status"] = serde_json::json!("completed");
     history["messages"][2]["attachments"].as_array_mut().unwrap().push(serde_json::json!({
@@ -9996,7 +10100,7 @@ mod tests {
     let later = media_turn_snapshot(&history, "target", "video", &mut poll);
     assert_eq!(later.len(), 1);
     assert!(matches!(&later[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/final.mp4"));
-    assert!(poll.confirmed);
+    assert!(poll.confirmed());
   }
 
   #[test]
@@ -10011,10 +10115,10 @@ mod tests {
     ]});
     let first = media_turn_snapshot(&history, "target", "video", &mut poll);
     assert_eq!(first.len(), 1);
-    assert!(!poll.confirmed);
+    assert!(!poll.confirmed());
     poll.downloaded.insert(first[0].dedup_key.clone());
     assert!(media_turn_snapshot(&history, "target", "video", &mut poll).is_empty());
-    assert!(!poll.confirmed);
+    assert!(!poll.confirmed());
     history["messages"].as_array_mut().unwrap().push(serde_json::json!({
       "role":"assistant","status":"completed","video_path":"workspace/second.mp4",
       "placeholders":[{"status":"generating"}]
@@ -10022,11 +10126,11 @@ mod tests {
     let later = media_turn_snapshot(&history, "target", "video", &mut poll);
     assert_eq!(later.len(), 1);
     assert!(matches!(&later[0].source, MuseMediaSource::DaemonPath(p) if p == "workspace/second.mp4"));
-    assert!(!poll.confirmed);
+    assert!(!poll.confirmed());
     poll.downloaded.insert(later[0].dedup_key.clone());
     history["messages"][5]["placeholders"] = serde_json::json!([]);
     assert!(media_turn_snapshot(&history, "target", "video", &mut poll).is_empty());
-    assert!(poll.confirmed);
+    assert!(poll.confirmed());
   }
 
   #[test]
