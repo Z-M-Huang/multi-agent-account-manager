@@ -145,6 +145,7 @@ jobs:
           set -eo pipefail
           cargo test --manifest-path src-tauri/Cargo.toml --locked --lib fork_identity -- --nocapture | tee "$RUNNER_TEMP/tests"
           grep -E 'test result: ok. [1-9][0-9]* passed' "$RUNNER_TEMP/tests"
+      - run: cargo clean --manifest-path src-tauri/Cargo.toml --profile dev
       - run: npm run tauri -- build --target universal-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
       - run: bash scripts/release/apple.sh macos
       - shell: bash

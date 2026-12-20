@@ -78,6 +78,8 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var ReinstallDir
+Var ReinstallProof
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -194,6 +196,15 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !macroend
 
 Function GuardForkTarget
+  ; The in-place uninstaller removes both ownership files but preserves user files.
+  ${If} $ReinstallDir != ""
+  ${AndIf} $INSTDIR == $ReinstallDir
+  ${AndIf} ${FileExists} "$ReinstallProof"
+  ${AndIfNot} ${FileExists} "$INSTDIR\.diehao-install.ini"
+  ${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+    Return
+  ${EndIf}
   ${If} ${FileExists} "$INSTDIR\*.*"
     FindFirst $R7 $R8 "$INSTDIR\*"
     ${While} $R8 != ""
@@ -207,6 +218,18 @@ Function GuardForkTarget
     ${EndWhile}
     FindClose $R7
   ${EndIf}
+FunctionEnd
+
+Function ClearReinstallProof
+  ${If} $ReinstallProof != ""
+    Delete "$ReinstallProof"
+    StrCpy $ReinstallProof ""
+  ${EndIf}
+  StrCpy $ReinstallDir ""
+FunctionEnd
+
+Function .onGUIEnd
+  Call ClearReinstallProof
 FunctionEnd
 
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
@@ -398,6 +421,12 @@ Function PageLeaveReinstall
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
       !insertmacro RequireForkInstall "$4"
+      Call ClearReinstallProof
+      ClearErrors
+      GetTempFileName $ReinstallProof "$4"
+      ${If} ${Errors}
+        Abort "Cannot preserve the verified installation directory."
+      ${EndIf}
       StrCpy $R1 '"$4\uninstall.exe"'
       ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
@@ -410,7 +439,8 @@ Function PageLeaveReinstall
     ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
 
     ${If} $0 <> 0
-    ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${OrIf} ${FileExists} "$4\${MAINBINARYNAME}.exe"
+      Call ClearReinstallProof
       ; User cancelled wix uninstaller? return to select un/reinstall page
       ${If} $WixMode = 1
       ${AndIf} $0 = 1602
@@ -427,13 +457,12 @@ Function PageLeaveReinstall
       Abort
     ${EndIf}
 
-    ; The NSIS uninstaller was run in place (`_?=`), so it cannot delete itself
-    ; and the install directory, clean them up here once the uninstall succeeded
+    ; The NSIS uninstaller was run in place (`_?=`), so it cannot delete itself.
     ; https://nsis.sourceforge.io/Docs/Chapter3.html#:~:text=path%20contains%20spaces.-,3.2.3%20Examples,-installer.exe%20/NCRC
     ${If} $WixMode = 0
     ${AndIf} $4 != ""
       Delete "$4\uninstall.exe"
-      RMDir "$4"
+      StrCpy $ReinstallDir "$4"
     ${EndIf}
     ${If} $INSTDIR == "$LOCALAPPDATA\${PRODUCTNAME}"
       StrCpy $INSTDIR "$LOCALAPPDATA\${INSTALLDIRNAME}"
@@ -717,6 +746,7 @@ SectionEnd
 
 Section Install
   Call GuardForkTarget
+  Call ClearReinstallProof
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL

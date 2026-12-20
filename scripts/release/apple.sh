@@ -28,7 +28,12 @@ COPYFILE_DISABLE=1 tar -czf out/account-manager-macos-universal.app.tar.gz -C "$
 tar -xzf out/*.tar.gz -C "$tmp/archive"
 cp -R "$app" "$tmp/stage/"
 ln -s /Applications "$tmp/stage/Applications"
-hdiutil create -volname "Diehao Fork" -srcfolder "$tmp/stage" -format UDZO out/account-manager-macos-universal.dmg
+# hdiutil can underestimate the temporary writable volume when copying a signed app.
+size_kib=$(du -sk "$app" | cut -f1)
+df -h "$tmp" out
+echo "release DMG payload_kib=$size_kib headroom_mib=128"
+hdiutil create -size "$((size_kib + 128 * 1024))k" -fs HFS+ -volname "Diehao Fork" \
+  -srcfolder "$tmp/stage" -format UDZO out/account-manager-macos-universal.dmg
 hdiutil attach -readonly -nobrowse -mountpoint "$tmp/mounted" out/*.dmg
 trap 'hdiutil detach "$tmp/mounted" && rm -rf "$tmp"' EXIT
 for location in archive mounted; do
