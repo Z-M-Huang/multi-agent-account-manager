@@ -7,6 +7,93 @@ pub(super) fn http_media_limit(kind: &str) -> usize {
   if kind == "image" { 10 * 1024 * 1024 } else { 25 * 1024 * 1024 }
 }
 
+type MuseWatchers = HashMap<(String, String), tokio::sync::watch::Sender<bool>>;
+
+pub(super) struct MuseWatcher<'a> {
+  key: &'a (String, String),
+  sender: &'a tokio::sync::watch::Sender<bool>,
+}
+
+impl MuseWatcher<'_> {
+  // Acquire after the async store lock. Keep ownership through the message
+  // mutation so cancellation or replacement cannot race a queued event.
+  pub(super) fn claim<'a>(
+    &self,
+    watchers: &'a std::sync::Mutex<MuseWatchers>,
+  ) -> Option<std::sync::MutexGuard<'a, MuseWatchers>> {
+    let map = watchers.lock().ok()?;
+    map.get(self.key)?.same_channel(self.sender).then_some(map)
+  }
+}
+
+#[test]
+fn queued_muse_updates_cannot_change_a_cancelled_or_replaced_reply() {
+  let key = ("account".to_string(), "group".to_string());
+  let (sender, _) = tokio::sync::watch::channel(false);
+  let watchers = std::sync::Mutex::new(HashMap::from([(key.clone(), sender.clone())]));
+  let watcher = MuseWatcher { key: &key, sender: &sender };
+  let apply = |reply: &mut String| {
+    if let Some(_owner) = watcher.claim(&watchers) {
+      reply.push_str(" updated");
+    }
+  };
+  let mut reply = String::from("original");
+  watchers.lock().unwrap().remove(&key);
+  apply(&mut reply);
+  assert_eq!(reply, "original");
+  watchers.lock().unwrap().insert(key.clone(), tokio::sync::watch::channel(false).0);
+  apply(&mut reply);
+  assert_eq!(reply, "original");
+  watchers.lock().unwrap().insert(key.clone(), sender.clone());
+  apply(&mut reply);
+  assert_eq!(reply, "original updated");
+}
+
+async fn known_muse_media(dir: &Path, items: &[GroupMediaAttachment]) -> crate::protocol_muse::FollowupMedia {
+  let mut seen = crate::protocol_muse::FollowupMedia::default();
+  for item in items {
+    if !item.url.is_empty() {
+      seen.record(item);
+    } else if let Some(name) = item.local_path.as_deref()
+      .and_then(|name| SessionManager::validate_media_cache_filename(name).ok())
+    {
+      if let Ok(bytes) = tokio::fs::read(dir.join(name)).await {
+        seen.record_bytes(&bytes);
+      }
+    }
+  }
+  seen
+}
+
+#[tokio::test]
+async fn muse_followup_caches_only_new_files_across_partial_results() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut cached = Vec::new();
+  for urls in [vec!["YQ=="], vec!["YQ==", "Yg=="]] {
+    let mut seen = known_muse_media(&dir.path().join("media_cache"), &cached).await;
+    let mut items = urls.into_iter().map(|payload| GroupMediaAttachment {
+      kind: "video".into(),
+      url: format!("data:video/mp4;base64,{payload}"),
+      mime_type: Some("video/mp4".into()),
+      name: Some("video.mp4".into()),
+      local_path: None,
+      text_preview: None,
+      size_bytes: None,
+      sync_blob_sha256: None,
+    }).collect::<Vec<_>>();
+    items.retain(|item| seen.record(item));
+    cached.extend(SessionManager::cache_group_media_attachments(
+      dir.path(), &ProviderId::muse(), None, "", items,
+    ).await);
+  }
+  assert_eq!(cached.len(), 2);
+  let files = cached.iter().map(|item| {
+    assert!(item.url.is_empty());
+    std::fs::read(dir.path().join("media_cache").join(item.local_path.as_ref().unwrap())).unwrap()
+  }).collect::<Vec<_>>();
+  assert_eq!(files, [b"a", b"b"]);
+}
+
 impl SessionManager {
   pub(super) fn safe_media_cache_ext(mime: Option<&str>, name: Option<&str>, url: &str) -> &'static str {
     for raw in [name.unwrap_or(""), url.split(['?', '#']).next().unwrap_or("")] {
@@ -1952,13 +2039,14 @@ impl SessionManager {
     muse_uuid: String,
     initial_msg_id: String,
     session_id: String,
+    request_node_id: Option<String>,
     initial_reply_text: String,
-    initial_media_count: usize,
     ignored_approval_id: Option<String>,
     max_watch_secs: u64,
     proxy_url: Option<Url>,
     cookie_header: String,
   ) {
+    let Some(node) = request_node_id.filter(|id| !id.trim().is_empty()) else { return };
     let clean_sid = session_id.trim().to_string();
     if clean_sid.is_empty() || cookie_header.trim().is_empty() {
       return;
@@ -1969,6 +2057,8 @@ impl SessionManager {
       if let Some(old_tx) = map.insert(watcher_key.clone(), cancel_tx.clone()) {
         let _ = old_tx.send(true);
       }
+    } else {
+      return;
     }
 
     let mgr = Arc::clone(self);
@@ -1987,13 +2077,22 @@ impl SessionManager {
       let p_ck = cookie_header.clone();
       let p_sid = clean_sid.clone();
       let p_text = initial_reply_text.clone();
+      let (cache_dir, existing) = {
+        let locked = mgr.inner.lock().await;
+        let existing = locked.store.group_chats.iter().find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == initial_msg_id))
+          .map(|m| m.media.clone()).unwrap_or_default();
+        (locked.app_data_dir.join("media_cache"), existing)
+      };
+      let initial_media = known_muse_media(&cache_dir, &existing).await;
       let poller_handle = tauri::async_runtime::spawn(async move {
         crate::protocol_muse::run_muse_session_followup_watcher(
           p_px,
           p_ck,
           p_sid,
+          node,
           p_text,
-          initial_media_count,
+          initial_media,
           ignored_approvals,
           max_watch_secs,
           cancel_rx,
@@ -2002,7 +2101,11 @@ impl SessionManager {
         .await;
       });
 
+      let watcher = MuseWatcher { key: &watcher_key, sender: &cancel_tx };
       while let Some(ev) = ev_rx.recv().await {
+        if watcher.claim(&mgr.group_muse_watchers).is_none() {
+          break;
+        }
         match ev {
           crate::protocol_muse::MuseFollowupEvent::Completed { text, media } => {
             let (clean_text, cached_media) = mgr
@@ -2021,6 +2124,7 @@ impl SessionManager {
             let mut msg_missing = false;
             {
               let mut locked = mgr.inner.lock().await;
+              let Some(_owner) = watcher.claim(&mgr.group_muse_watchers) else { break };
               if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
                 if let Some(existing) = g.messages.iter_mut().find(|gm| gm.id == initial_msg_id) {
                   let mut mutated = false;
@@ -2065,7 +2169,7 @@ impl SessionManager {
           }
           crate::protocol_muse::MuseFollowupEvent::NeedsApproval { approval } => {
             mgr
-              .update_group_message_approval_state(
+              .update_group_message_approval_state_guarded(
                 &app_h,
                 &group_id,
                 &initial_msg_id,
@@ -2074,6 +2178,7 @@ impl SessionManager {
                 Some(None),
                 Some(Some(approval)),
                 true,
+                Some(&watcher),
               )
               .await;
             break;

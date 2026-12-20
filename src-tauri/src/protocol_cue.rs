@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::protocol_client::{
   build_protocol_http_client, extract_markdown_media, fetch_media_as_data_url, ProtocolOutcome,
   ProtocolReply, SubmissionCheckpoint,
@@ -1907,6 +1908,7 @@ pub async fn send_and_stream_reply_with_meta(
 
   ProtocolOutcome::Ok(CueSendResult {
     reply: ProtocolReply {
+      request_node_id: None,
       text,
       media,
       thread_url: Some(thread_url),

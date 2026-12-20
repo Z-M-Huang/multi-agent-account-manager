@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::providers::ProviderId;
 use crate::session_manager::SessionManager;
 use crate::storage::{
@@ -959,6 +960,13 @@ pub struct SelfHostedRealtimeRuntime {
   status: StdMutex<SelfHostedSyncStatus>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EventPull {
+  Manual,
+  Resume,
+  Realtime,
+}
+
 impl SelfHostedRealtimeRuntime {
   pub fn new() -> Arc<Self> {
     let (stop_tx, _) = watch::channel(0u64);
@@ -1062,7 +1070,7 @@ impl SelfHostedRealtimeRuntime {
           st.connected = false;
         });
 
-        let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
+        let _ = mgr.pull_events_for(&app, &cfg, EventPull::Realtime).await;
 
         let mut req = match ws_url.as_str().into_client_request() {
           Ok(r) => r,
@@ -1180,9 +1188,10 @@ impl SelfHostedRealtimeRuntime {
               }
               if hb_ticks % 3 == 0 {
                 let mgr_catchup = Arc::clone(&mgr);
+                let catchup_cfg = cfg.clone();
                 let app_catchup = app.clone();
                 tauri::async_runtime::spawn(async move {
-                  let _ = mgr_catchup.self_hosted_sync_pull_events_internal(&app_catchup).await;
+                  let _ = mgr_catchup.pull_events_for(&app_catchup, &catchup_cfg, EventPull::Realtime).await;
                 });
               }
             }
@@ -1207,7 +1216,7 @@ impl SelfHostedRealtimeRuntime {
                         });
                         let cur_cursor = mgr.current_self_hosted_cursor().await;
                         if srv_seq > cur_cursor {
-                          let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
+                          let _ = mgr.pull_events_for(&app, &cfg, EventPull::Realtime).await;
                         }
                         if snap_rev > 0 {
                           let mgr_pull = Arc::clone(&mgr);
@@ -1236,7 +1245,7 @@ impl SelfHostedRealtimeRuntime {
                                 if min_seq > cur_cursor.saturating_add(1) {
                                   need_catchup = true;
                                 } else {
-                                  let _ = mgr.apply_self_hosted_sync_events(&app, envelopes).await;
+                                  let _ = mgr.apply_self_hosted_sync_events(&app, envelopes, &cfg, EventPull::Realtime, srv_seq).await;
                                   if srv_seq > max_env_seq {
                                     need_catchup = true;
                                   }
@@ -1251,7 +1260,7 @@ impl SelfHostedRealtimeRuntime {
                             need_catchup = true;
                           }
                           if need_catchup {
-                            let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
+                            let _ = mgr.pull_events_for(&app, &cfg, EventPull::Realtime).await;
                           }
                         }
                       }

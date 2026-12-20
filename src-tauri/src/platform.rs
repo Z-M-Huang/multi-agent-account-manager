@@ -6121,26 +6121,7 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     }
   }
   set.abort_all();
-  if fallback_ip.is_some() {
-    return fallback_ip;
-  }
-
-  let resp = client
-    .get("http://ip-api.com/json/?fields=status,query,countryCode,city")
-    .send()
-    .await
-    .ok()?;
-  if !resp.status().is_success() {
-    return None;
-  }
-  let val = resp.json::<serde_json::Value>().await.ok()?;
-  if val.get("status").and_then(|v| v.as_str()) != Some("success") {
-    return None;
-  }
-  let ip = parse_valid_exit_ip(val.get("query")?.as_str()?)?;
-  let country = val.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
-  let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
-  Some((ip, format_exit_location(country, city)))
+  fallback_ip
 }
 
 #[cfg(windows)]

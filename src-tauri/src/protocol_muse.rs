@@ -4231,7 +4231,8 @@ async fn resolve_muse_media_candidates(
   cookie_header: &str,
   candidates: Vec<MuseMediaCandidate>,
   state: &mut MuseStreamState,
-) {
+) -> bool {
+  let mut retry_pending = false;
   for cand in candidates {
     if !state.seen_media_keys.insert(cand.dedup_key.clone()) {
       continue;
@@ -4326,6 +4327,9 @@ async fn resolve_muse_media_candidates(
               sync_blob_sha256: None,
             });
           }
+        } else {
+          // A history entry can precede the daemon file becoming readable.
+          retry_pending = true;
         }
       }
       MuseMediaSource::HttpUrl(url) => {
@@ -4352,6 +4356,7 @@ async fn resolve_muse_media_candidates(
       }
     }
   }
+  retry_pending
 }
 
 fn muse_field<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
@@ -5169,17 +5174,15 @@ async fn try_recover_muse_reply_from_history(
   recovered_any
 }
 
-async fn finalize_muse_reply_media(
+async fn resolve_muse_text_media(
   conn: &mut MuseNoiseConn,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   state: &mut MuseStreamState,
-) {
+) -> bool {
   let mut text_cands = collect_markdown_relative_daemon_images(&state.reply_text);
   text_cands.extend(collect_muse_bracket_media_tags(&state.reply_text));
-  if !text_cands.is_empty() {
-    resolve_muse_media_candidates(conn, proxy_url, cookie_header, text_cands, state).await;
-  }
+  let retry = resolve_muse_media_candidates(conn, proxy_url, cookie_header, text_cands, state).await;
   for item in crate::protocol_client::extract_markdown_media(&state.reply_text) {
     let cand_key = format!("md:{}", item.url);
     if state.seen_media_keys.insert(cand_key.clone()) && state.captured_candidates.len() < 24 {
@@ -5205,6 +5208,16 @@ async fn finalize_muse_reply_media(
       state.media.push(item);
     }
   }
+  retry
+}
+
+async fn finalize_muse_reply_media(
+  conn: &mut MuseNoiseConn,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  state: &mut MuseStreamState,
+) {
+  resolve_muse_text_media(conn, proxy_url, cookie_header, state).await;
   let use_full_turn_window = !state.sent_node_id.trim().is_empty()
     && (muse_effective_expected_media_kind(state).is_some()
       || muse_text_promises_async_media(&state.reply_text));
@@ -5356,6 +5369,7 @@ fn muse_stream_output(
     ProtocolOutcome::FallbackWebView("Muse 媒体任务尚未确认完成".to_string())
   } else {
     ProtocolOutcome::Ok(ProtocolReply {
+      request_node_id: Some(state.sent_node_id),
       text: state.reply_text,
       media: state.media,
       thread_url: None,
@@ -7109,6 +7123,7 @@ async fn stream_muse_reply_core_ext(
             finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
             return (
               ProtocolOutcome::Ok(ProtocolReply {
+                request_node_id: Some(state.sent_node_id),
                 text: state.reply_text,
                 media: state.media,
                 thread_url: None,
@@ -7118,6 +7133,7 @@ async fn stream_muse_reply_core_ext(
           }
           return (
             ProtocolOutcome::Ok(ProtocolReply {
+              request_node_id: None,
               text: "已拒绝 Muse 审批请求，任务已停止继续执行。".to_string(),
               media: Vec::new(),
               thread_url: None,
@@ -7606,6 +7622,7 @@ async fn stream_muse_reply_core_ext(
   } else if state.post_deny_resume {
     (
       ProtocolOutcome::Ok(ProtocolReply {
+        request_node_id: None,
         text: "已拒绝 Muse 审批请求，任务已停止继续执行。".to_string(),
         media: Vec::new(),
         thread_url: None,
@@ -8006,6 +8023,7 @@ pub async fn send_side_chat_prompt_with_title(
           .map(ToString::to_string);
         if let Some(text) = reply_text {
           return ProtocolOutcome::Ok(ProtocolReply {
+            request_node_id: None,
             text,
             media: Vec::new(),
             thread_url: None,
@@ -8522,8 +8540,10 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   };
 
   let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+  let mut approval_history = MuseMediaPoll { history_limit: Some(20), ..Default::default() };
   let (baseline_seq, last_user_node_id) = loop {
-    let limit = media_resume.as_ref().map_or(20, |(_, poll)| poll.history_limit());
+    let poll = media_resume.as_mut().map(|(_, poll)| &mut **poll).unwrap_or(&mut approval_history);
+    let limit = poll.history_limit();
     let hist_path = muse_history_path_with_limit(clean_sid, limit);
     let history = match conn
       .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(6))
@@ -8533,10 +8553,8 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
       _ => break (None, None),
     };
     let entries = muse_history_entries_sorted(&history);
-    if let Some((_, poll)) = media_resume.as_mut() {
-      if poll.widen_approval_history(&entries) {
-        continue;
-      }
+    if poll.widen_approval_history(&entries) {
+      continue;
     }
     break muse_history_latest_meta(&entries, media_resume.as_ref().map(|(node, _)| *node));
   };
@@ -8717,6 +8735,7 @@ pub async fn sync_session_reply_or_approval(
   }
   finalize_muse_reply_media(&mut conn, proxy_url, cookie_header, &mut state).await;
   ProtocolOutcome::Ok(ProtocolReply {
+    request_node_id: Some(state.sent_node_id),
     text: state.reply_text,
     media: state.media,
     thread_url: clean_sid.map(format_muse_session_thread_url),
@@ -8733,20 +8752,13 @@ pub(crate) enum MuseFollowupEvent {
   },
 }
 
-fn muse_history_latest_seqs(hist_val: &Value) -> (i64, i64) {
-  let entries = muse_history_entries_sorted(hist_val);
-  let mut max_seq = 0i64;
-  let mut max_user_seq = 0i64;
-  for ev in entries {
-    let seq = ev.get("seq").and_then(|s| s.as_i64()).unwrap_or(0);
-    if seq > max_seq {
-      max_seq = seq;
-    }
-    if history_entry_role(ev) == "user" && seq > max_user_seq {
-      max_user_seq = seq;
-    }
-  }
-  (max_seq, max_user_seq)
+fn muse_followup_turn<'a>(history: &'a Value, node: &str) -> Option<(i64, Vec<&'a Value>)> {
+  let entries = muse_history_entries_sorted(history);
+  let (seq, matched) = muse_history_latest_meta(&entries, Some(node));
+  matched?;
+  let (user, mut turn) = muse_history_turn_window(&entries, node)?;
+  turn.retain(|entry| muse_history_entry_matches(user, node, entry, true));
+  Some((seq.unwrap_or_default(), turn))
 }
 
 // Background watchers share the account-wide approval queue. Unlike a live
@@ -8762,13 +8774,45 @@ fn muse_followup_approval(
   })
 }
 
+// Cache filenames are random and large data URLs are cleared on write.
+// Match cached bytes to incoming data URLs without retaining their payloads.
+#[derive(Default)]
+pub(crate) struct FollowupMedia(HashSet<[u8; 32]>);
+
+impl FollowupMedia {
+  pub(crate) fn record(&mut self, item: &GroupMediaAttachment) -> bool {
+    if let Some((meta, payload)) = item.url.split_once(',') {
+      if meta.starts_with("data:") && meta.ends_with(";base64") {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload) {
+          return self.record_bytes(&bytes);
+        }
+      }
+    }
+    !item.url.is_empty() && self.0.insert(Sha256::digest(item.url.as_bytes()).into())
+  }
+
+  pub(crate) fn record_bytes(&mut self, bytes: &[u8]) -> bool {
+    self.0.insert(Sha256::digest(bytes).into())
+  }
+}
+
+fn followup_media_due(
+  candidates: &[MuseMediaCandidate],
+  attempted: &HashSet<String>,
+  retry_pending: bool,
+) -> bool {
+  !candidates.is_empty()
+    && (retry_pending || candidates.iter().any(|cand| !attempted.contains(&cand.dedup_key)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_muse_session_followup_watcher(
   proxy_url: Option<url::Url>,
   cookie_header: String,
   session_id: String,
+  request_node_id: String,
   initial_reply_text: String,
-  initial_media_count: usize,
+  mut emitted_media: FollowupMedia,
   ignored_approval_ids: HashSet<String>,
   max_watch_secs: u64,
   mut cancel_rx: tokio::sync::watch::Receiver<bool>,
@@ -8782,13 +8826,11 @@ pub(crate) async fn run_muse_session_followup_watcher(
     return;
   };
   let mut conn: Option<MuseNoiseConn> = None;
-  let hist_path = muse_history_path_with_limit(Some(clean_sid), 40);
-  let mut baseline_max_seq = 0i64;
-  let mut baseline_user_seq = 0i64;
-  let mut baseline_initialized = false;
+  let mut history = MuseMediaPoll { history_limit: Some(40), ..Default::default() };
+  let mut baseline_max_seq = None;
   let mut last_emitted_text = initial_reply_text.trim().to_string();
-  let mut last_emitted_media_count = initial_media_count;
   let mut attempted_media_keys: HashSet<String> = HashSet::new();
+  let mut retry_pending = false;
 
   let deadline = tokio::time::Instant::now() + Duration::from_secs(max_watch_secs.clamp(60, 900));
   let mut first_tick = true;
@@ -8825,6 +8867,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
       continue;
     };
 
+    let hist_path = muse_history_path_with_limit(Some(clean_sid), history.history_limit());
     let hist_val = match c
       .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
       .await
@@ -8837,15 +8880,19 @@ pub(crate) async fn run_muse_session_followup_watcher(
       }
     };
 
-    let (cur_max_seq, cur_user_seq) = muse_history_latest_seqs(&hist_val);
-    let was_initialized = baseline_initialized;
-    if !baseline_initialized {
-      baseline_max_seq = cur_max_seq;
-      baseline_user_seq = cur_user_seq;
-      baseline_initialized = true;
-    } else if cur_user_seq > baseline_user_seq {
-      break;
-    }
+    let Some((cur_max_seq, turn_entries)) = muse_followup_turn(&hist_val, &request_node_id) else {
+      if history.widen_approval_history(&muse_history_entries_sorted(&hist_val)) {
+        first_tick = true;
+        continue;
+      }
+      // A stale first response may predate this request. Once observed, never
+      // follow another user turn in the same session.
+      if baseline_max_seq.is_some() {
+        break;
+      }
+      continue;
+    };
+    let has_new_seq = baseline_max_seq.replace(cur_max_seq).is_some_and(|prev| cur_max_seq > prev);
 
     if let Some(approval) = muse_followup_approval(
       c.fetch_all_pending_approvals().await,
@@ -8856,17 +8903,13 @@ pub(crate) async fn run_muse_session_followup_watcher(
       break;
     }
 
-    let turn_entries = muse_studio_latest_history_turn(&hist_val);
     let raw_text = extract_muse_reply_text_from_entries_with_options(&turn_entries, false);
     let cands = extract_muse_media_from_entries(&turn_entries);
-    let has_new_seq = was_initialized && cur_max_seq > baseline_max_seq;
-    let has_untried_media = cands
-      .iter()
-      .any(|cand| !attempted_media_keys.contains(&cand.dedup_key));
+    let media_due = followup_media_due(&cands, &attempted_media_keys, retry_pending);
     let text_grew = !raw_text.trim().is_empty()
       && raw_text.trim() != last_emitted_text.as_str()
       && raw_text.trim().len() > last_emitted_text.len() + 4;
-    if !has_new_seq && !has_untried_media && !text_grew {
+    if !has_new_seq && !media_due && !text_grew {
       continue;
     }
     for cand in &cands {
@@ -8882,7 +8925,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
       prompt_hint: String::new(),
       studio_no_thumb: false,
       expected_media_kind: None,
-      sent_node_id: String::new(),
+      sent_node_id: request_node_id.clone(),
       session_id: Some(clean_sid.to_string()),
       origin_id: None,
       execution_id: None,
@@ -8911,26 +8954,25 @@ pub(crate) async fn run_muse_session_followup_watcher(
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
     };
-    collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
     for entry in &turn_entries {
       collect_muse_widgets_from_value(entry, &mut state.widgets);
     }
     refresh_muse_reply_widgets(&mut state, &None);
-    if !cands.is_empty() {
+    retry_pending =
       resolve_muse_media_candidates(c, proxy_url.as_ref(), &cookie_header, cands, &mut state).await;
-    }
-    finalize_muse_reply_media(c, proxy_url.as_ref(), &cookie_header, &mut state).await;
+    // Use only this verified history snapshot, including for inline media.
+    retry_pending |= resolve_muse_text_media(c, proxy_url.as_ref(), &cookie_header, &mut state).await;
+    state.reply_text = strip_muse_sandbox_markdown_placeholders(&state.reply_text);
+    state.reply_text = apply_muse_widget_replacements(&state.reply_text, &state.widgets, true);
 
     let final_text = state.reply_text.trim().to_string();
-    let media_improved = state.media.len() > last_emitted_media_count;
+    let has_video = state.media.iter().any(|m| m.kind.eq_ignore_ascii_case("video"));
+    state.media.retain(|item| emitted_media.record(item));
+    let media_improved = !state.media.is_empty();
     let text_improved = !final_text.is_empty() && final_text != last_emitted_text;
-    baseline_max_seq = cur_max_seq;
 
     if media_improved || text_improved {
       last_emitted_text = final_text.clone();
-      last_emitted_media_count = state.media.len();
-      let got_new_media = state.media.len() > initial_media_count;
-      let has_video = state.media.iter().any(|m| m.kind.eq_ignore_ascii_case("video"));
       let still_expecting_video = muse_text_mentions_media_kind(&final_text) == Some("video")
         && muse_text_promises_async_media(&final_text)
         && !has_video;
@@ -8938,7 +8980,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
         text: final_text,
         media: state.media,
       });
-      if got_new_media && !still_expecting_video {
+      if media_improved && !still_expecting_video && !retry_pending {
         break;
       }
     }
@@ -10984,6 +11026,64 @@ mod tests {
       "payload": { "id": "id-456" }
     });
     assert!(muse_user_matches(&entry_id, "id-456"));
+  }
+
+  #[test]
+  fn group_followup_and_approval_recover_the_user_before_a_long_tool_sequence() {
+    let mut entries = vec![serde_json::json!({"role":"user","node_id":"target","seq":1})];
+    entries.extend((2..=130).map(|seq| serde_json::json!({"role":"tool","seq":seq})));
+    for initial in [20, 40] {
+      let mut history = MuseMediaPoll { history_limit: Some(initial), ..Default::default() };
+      loop {
+        let limit = history.history_limit();
+        let page = serde_json::json!(&entries[entries.len().saturating_sub(limit)..]);
+        let sorted = muse_history_entries_sorted(&page);
+        if !history.widen_approval_history(&sorted) {
+          let (_, node) = muse_history_latest_meta(&sorted, None);
+          assert_eq!(node.as_deref(), Some("target"));
+          assert_eq!(muse_followup_turn(&page, "target").unwrap().0, 130);
+          break;
+        }
+        assert!(history.history_limit() > limit);
+      }
+    }
+  }
+
+  #[test]
+  fn followup_waits_for_its_node_and_stops_at_an_intervening_turn() {
+    let mut history = serde_json::json!([
+      {"role":"user","node_id":"old","seq":1},
+      {"role":"assistant","content":"previous answer","seq":2}
+    ]);
+    assert!(muse_followup_turn(&history, "current").is_none());
+    history.as_array_mut().unwrap().extend([
+      serde_json::json!({"role":"user","node_id":"current","seq":3}),
+      serde_json::json!({"role":"assistant","reply_to_message_id":"old","seq":4}),
+      serde_json::json!({"role":"assistant","reply_to_message_id":"current","seq":5}),
+    ]);
+    let (_, turn) = muse_followup_turn(&history, "current").unwrap();
+    assert_eq!(turn.len(), 1);
+    assert_eq!(turn[0]["seq"], 5);
+    history.as_array_mut().unwrap().push(serde_json::json!({"role":"user","node_id":"next","seq":6}));
+    assert!(muse_followup_turn(&history, "current").is_none());
+  }
+
+  #[test]
+  fn followup_retries_unavailable_files_even_when_history_is_unchanged() {
+    let files = vec![MuseMediaCandidate {
+      dedup_key: "daemon:workspace/late.mp4".into(),
+      source: MuseMediaSource::DaemonPath("workspace/late.mp4".into()),
+      kind: "video".into(),
+      name: None,
+      mime_type: None,
+      fallback_http_url: None,
+    }];
+    let mut attempted = HashSet::new();
+    assert!(followup_media_due(&files, &attempted, false));
+    attempted.insert(files[0].dedup_key.clone());
+    assert!(followup_media_due(&files, &attempted, true));
+    assert!(!followup_media_due(&files, &attempted, false));
+    assert!(!followup_media_due(&[], &attempted, true));
   }
 
   #[test]

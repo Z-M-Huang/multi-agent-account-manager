@@ -2516,6 +2516,7 @@ function acceptSnapshot(nextSnap: ManagerSnapshot): boolean {
     return false;
   }
   snapshot = nextSnap;
+  syncWelfareAccount();
   return true;
 }
 let proLicenseStatus: ProLicenseStatusSnapshot | null = null;
@@ -4405,6 +4406,7 @@ function getActiveProxyPoolSponsors(): SponsorItem[] {
 }
 
 function getMyWinsList(): LotteryWinItem[] {
+  if (!snapshot?.cloudAccount?.loggedIn) return [];
   if (welfareState.myWins.length > 0) return welfareState.myWins;
   const lt = welfareState.lottery;
   if (!lt) return [];
@@ -4518,7 +4520,40 @@ function formatWelfareDateTime(ms: number | null | undefined): string {
 let welfareRefreshSeq = 0;
 let welfareRefreshInFlight: Promise<void> | null = null;
 
+let welfareOwner = "";
+let welfareSession = 0;
+
+function syncWelfareAccount(): number {
+  const account = snapshot?.cloudAccount;
+  const owner = account?.loggedIn
+    ? JSON.stringify([account.serverUrl, account.userId, account.username, account.loggedInAtMs])
+    : "";
+  if (owner !== welfareOwner) {
+    welfareOwner = owner;
+    welfareSession++;
+    welfareRefreshSeq++;
+    welfareRefreshInFlight = null;
+    welfareState.loaded = false;
+    welfareState.loading = false;
+    welfareState.lottery = null;
+    welfareState.myWins = [];
+    welfareState.unclaimedCount = 0;
+    if (modal.kind === "welfare") {
+      modal = { kind: "welfare", tab: "wins", loading: false, emailDraft: "", emailCodeDraft: "" };
+    }
+  }
+  return welfareSession;
+}
+
+async function claimWelfareWin(winId: string): Promise<LotteryWinItem | null> {
+  const session = syncWelfareAccount();
+  if (!snapshot?.cloudAccount?.loggedIn) return null;
+  const win = await invoke<LotteryWinItem>("claim_lottery_win", { winId });
+  return session === syncWelfareAccount() ? win : null;
+}
+
 async function refreshWelfareData(force = false, silent = true): Promise<void> {
+  const session = syncWelfareAccount();
   if (welfareRefreshInFlight && !force) {
     return welfareRefreshInFlight;
   }
@@ -4538,7 +4573,7 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
           ? invoke<MyWinsPayload>("get_my_wins").catch(() => null)
           : Promise.resolve(null),
       ]);
-      if (seq !== welfareRefreshSeq) return;
+      if (session !== syncWelfareAccount() || seq !== welfareRefreshSeq) return;
       if (sp) welfareState.sponsors = sp;
       if (lt) {
         welfareState.lottery = lt;
@@ -4622,6 +4657,7 @@ async function openSponsorsModal(force = false): Promise<void> {
 }
 
 async function openWelfareModal(preferredTab?: "lottery" | "wins", force = false): Promise<void> {
+  syncWelfareAccount();
   const hasRound = hasActiveLotteryRound();
   const unclaimed = getUnclaimedWinsCount();
   const forceWinsAllowed = preferredTab === "wins";
@@ -6672,6 +6708,7 @@ function isMobilePlatform(platform: ManagerSnapshot["platform"] | undefined): bo
 }
 
 function syncViewModeFromSnapshot(state: ManagerSnapshot | null): void {
+  syncWelfareAccount();
   if (!state) return;
   if (state.activeGroupId) {
     viewMode = "groups";
@@ -8925,7 +8962,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const myWins = getMyWinsList();
     const unclaimedCount = getUnclaimedWinsCount();
     const hasRound = hasActiveLotteryRound();
-    const loggedIn = Boolean(state.cloudAccount?.loggedIn || lt?.loggedIn);
+    const loggedIn = Boolean(state.cloudAccount?.loggedIn);
     const hasWinsTab = myWins.length > 0 || modal.tab === "wins" || (loggedIn && hasRound);
 
     const activeTab: "lottery" | "wins" =
@@ -17422,6 +17459,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 }
 
 function render(): void {
+  syncWelfareAccount();
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
   document.documentElement.dataset.platform = snapshot.platform;
@@ -19966,7 +20004,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cur.message = undefined;
         rerenderPreservingScroll();
         try {
-          const updated = await invoke<LotteryWinItem>("claim_lottery_win", { winId });
+          const updated = await claimWelfareWin(winId);
+          if (!updated || modal !== cur) return;
           trackFeature("lottery.claim");
           const prevList = getMyWinsList();
           const nextList = prevList.some((x) => x.id === updated.id)

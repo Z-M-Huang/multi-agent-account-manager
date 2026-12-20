@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::protocol_client::{
   build_protocol_http_client, extract_markdown_media, format_reqwest_error, ProtocolOutcome,
   ProtocolReply, CHROME_UA, DirectUploadAttachment,
@@ -1220,6 +1221,7 @@ pub async fn send_and_stream_reply(
   );
 
   ProtocolOutcome::Ok(ProtocolReply {
+    request_node_id: None,
     text: final_text,
     media,
     thread_url,

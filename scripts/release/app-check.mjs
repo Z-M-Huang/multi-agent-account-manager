@@ -60,7 +60,8 @@ test('background and forced welfare refresh request only lottery and signed-in w
   const calls=[]
   const {config}=await loadConfigFromFile({command:'build',mode:'production'})
   const snapshot={cloudAccount:{loggedIn:false}}
-  const app=handlers(['refreshWelfareData'],{
+  const app=handlers(['syncWelfareAccount','refreshWelfareData'],{
+    welfareOwner:'',welfareSession:0,
     SHOW_SPONSORS:config.define.SHOW_SPONSORS,snapshot,welfareState:{},
     welfareRefreshInFlight:null,welfareRefreshSeq:0,hasTopbarWelfareEntry:()=>false,
     getActiveWelfareSponsors:()=>[],getActiveProxyPoolSponsors:()=>[],getUnclaimedWinsCount:()=>0,
@@ -70,4 +71,66 @@ test('background and forced welfare refresh request only lottery and signed-in w
   snapshot.cloudAccount.loggedIn=true
   await app.refreshWelfareData(true)
   assert.deepEqual(calls,['get_current_lottery','get_current_lottery','get_my_wins'])
+})
+
+test('embedded protocol action preserves the draft and disappears without hosts',()=>{
+  const rust=readFileSync('src-tauri/src/desktop_tools.rs','utf8')
+  // Exercise the embedded bridge functions after unescaping Rust format braces.
+  const section=(start,end)=>rust.slice(rust.indexOf(start),rust.indexOf(end,rust.indexOf(start)))
+    .replaceAll('{{','{').replaceAll('}}','}')
+  const bridge=section('function findChatInput()', 'function findSendButton')+
+    section('function refreshProtocolButton()', 'function start()')
+  let button
+  class TextArea {
+    tagName='TEXTAREA'
+    value='draft'
+    getBoundingClientRect(){return {width:200,height:60,bottom:80,top:20}}
+    focus(){}
+    dispatchEvent(){}
+  }
+  const input=new TextArea()
+  const window={HTMLTextAreaElement:TextArea,__diehaoDesktopHosts:[{}],__diehaoDesktopProtocolHint:'protocol'}
+  const document={
+    querySelectorAll:selector=>selector==='[data-dh-pill]'?(button?[button]:[]):[input],
+    createElement:()=>({style:{},setAttribute(){},remove(){button=null}}),
+    body:{appendChild:el=>{button=el}}
+  }
+  runInNewContext(bridge+';refreshProtocolButton()',{window,document,Event,scanAll(){}})
+  button.onclick()
+  button.onclick()
+  assert.equal(input.value,'protocol\n\n我的指令：draft')
+  window.__diehaoUpdateHosts([], '')
+  assert.equal(button,null)
+})
+
+test('logout clears prizes immediately and late refresh and claim results cannot cross sessions',async()=>{
+  const snapshot={cloudAccount:{loggedIn:true,userId:'first'}}
+  const welfareState={}
+  const delayed=Promise.withResolvers()
+  const app=handlers(['syncWelfareAccount','refreshWelfareData','claimWelfareWin'],{
+    snapshot,welfareState,welfareOwner:'',welfareSession:0,SHOW_SPONSORS:false,
+    welfareRefreshInFlight:null,welfareRefreshSeq:0,hasTopbarWelfareEntry:()=>false,
+    getActiveWelfareSponsors:()=>[],getActiveProxyPoolSponsors:()=>[],getUnclaimedWinsCount:()=>0,
+    async invoke(command){
+      await delayed.promise
+      if(command==='claim_lottery_win') return {id:'old'}
+      return {loggedIn:true,items:[{id:'old'}],unclaimedCount:1}
+    }
+  })
+  app.syncWelfareAccount()
+  welfareState.myWins=[{id:'old'}]
+  welfareState.lottery={myWin:{id:'old'}}
+  const refresh=app.refreshWelfareData()
+  const claim=app.claimWelfareWin('old')
+  snapshot.cloudAccount={loggedIn:false}
+  app.syncWelfareAccount()
+  assert.equal(welfareState.myWins.length,0)
+  assert.equal(welfareState.lottery,null)
+  snapshot.cloudAccount={loggedIn:true,userId:'second'}
+  app.syncWelfareAccount()
+  delayed.resolve()
+  await refresh
+  assert.equal(await claim,null)
+  assert.equal(welfareState.myWins.length,0)
+  assert.equal(welfareState.lottery,null)
 })

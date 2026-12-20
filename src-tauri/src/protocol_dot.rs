@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::protocol_client::{build_protocol_http_client, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint};
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use base64::Engine as _;
@@ -1891,6 +1892,7 @@ async fn send_and_receive_via_messaging_room(
     meta.initial_remote_ids = remote_ids;
     DotSendResult {
       reply: ProtocolReply {
+        request_node_id: None,
         text,
         media,
         thread_url: Some(canonical_url.clone()),
@@ -3806,6 +3808,7 @@ async fn send_and_stream_via_asb(
 
   let ok_result = |text: String, complete| DotSendResult {
     reply: ProtocolReply {
+      request_node_id: None,
       text,
       media: Vec::new(),
       thread_url: Some(canonical_url.to_string()),

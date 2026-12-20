@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use super::*;
 
 impl SessionManager {
@@ -653,8 +654,8 @@ impl SessionManager {
                   base_key.uuid.clone(),
                   msg_id.to_string(),
                   sid,
+                  reply.request_node_id,
                   clean_text.clone(),
-                  cached_media_count,
                   None,
                   max_watch_secs,
                   proxy_url.clone(),

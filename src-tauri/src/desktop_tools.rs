@@ -786,9 +786,19 @@ pub fn build_webview_desktop_bridge_js(
       }}
     }};
 
-    function ensureBadge() {{
+    function refreshProtocolButton() {{
       var olds = document.querySelectorAll('[data-dh-pill]');
       for (var oi = 0; oi < olds.length; oi++) olds[oi].remove();
+      if (!document.body || !window.__diehaoDesktopHosts.length) return;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-dh-pill', 'protocol');
+      btn.textContent = '插入电脑控制协议';
+      btn.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;padding:5px 10px;border:1px solid #93c5fd;border-radius:8px;background:#fff;color:#1d4ed8;cursor:pointer;';
+      btn.onclick = function() {{
+        if (!window.__diehaoInjectProtocolHint()) window.alert('请先打开聊天输入框');
+      }};
+      document.body.appendChild(btn);
     }}
 
     window.__diehaoInjectProtocolHint = function() {{
@@ -796,19 +806,19 @@ pub fn build_webview_desktop_bridge_js(
       if (!inp) return false;
       var curVal = (inp.value || inp.textContent || '').trim();
       var combined = window.__diehaoDesktopProtocolHint + (curVal ? ('\n\n我的指令：' + curVal) : '\n\n请先等待我描述具体要电脑做的事。');
-      fillInputElement(inp, combined);
-      return true;
+      if (curVal.indexOf(window.__diehaoDesktopProtocolHint) === 0) return true;
+      return fillInputElement(inp, combined);
     }};
 
     window.__diehaoUpdateHosts = function(newHosts, newHint) {{
       window.__diehaoDesktopHosts = newHosts || [];
       if (typeof newHint === 'string') window.__diehaoDesktopProtocolHint = newHint;
-      ensureBadge();
+      refreshProtocolButton();
       scanAll(true);
     }};
 
     function start() {{
-      ensureBadge();
+      refreshProtocolButton();
       scanAll(true);
       var pendingBlocks = new Set();
       var flushTimer = null;
