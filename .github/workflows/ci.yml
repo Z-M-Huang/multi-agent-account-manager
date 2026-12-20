@@ -17,11 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - shell: bash
-        run: echo "release event=$GITHUB_SHA source=$(git rev-parse HEAD) workflow=$GITHUB_WORKFLOW_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMITTED_SOURCE: ${{ inputs.source }}
+        run: bash scripts/release/select-source.sh
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
@@ -37,11 +40,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - shell: bash
-        run: echo "release event=$GITHUB_SHA source=$(git rev-parse HEAD) workflow=$GITHUB_WORKFLOW_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMITTED_SOURCE: ${{ inputs.source }}
+        run: bash scripts/release/select-source.sh
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24

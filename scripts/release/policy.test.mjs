@@ -51,7 +51,13 @@ test('workflow parser, pinned actions, trust and permissions',async()=>{
     assert.doesNotMatch(files[name],/contents: write|secrets\.|pull_request_target/)
     assert.match(files[name],/pull_request\.head\.sha/)
   }
+  for(const name of ['ci.yml','build-installers.yml']) {
+    const refs=[...files[name].matchAll(/^ +ref: (.+)$/gm)]
+    assert(refs.length>0 && refs.every(m=>m[1]==='${{ github.sha }}'))
+    assert.equal(files[name].split('run: bash scripts/release/select-source.sh').length-1,refs.length)
+  }
   const rc=files['release-rc.yml']
+  assert.equal(rc.split('source: ${{ needs.admit.outputs.source }}').length-1,2)
   assert.doesNotMatch(rc.split('  dispatch:')[1].split('  admit:')[0],/checkout|secrets\.|cache:/)
   for(const name of ['release.yml','start-prerelease.yml','release-rc.yml']) {
     assert.match(files[name],/queue: max/)
@@ -111,6 +117,19 @@ test('merge, squash, rebase and docs-only history including queue recovery',t=>{
     assert.equal(allocate(chain,rebased,3,[marker]).tag,'fork-v0.11.0-rc.1')
     assert.equal(g('rev-parse','HEAD'),rebased)
   } finally {process.chdir(cwd)}
+  g('restore','--source=HEAD','--staged','--worktree','README.md')
+  const select=(event,sha,source,prHead)=>{
+    const env={...process.env,GITHUB_EVENT_NAME:event,GITHUB_SHA:sha,GITHUB_REF:'refs/heads/main',
+      PR_HEAD:prHead,ADMITTED_SOURCE:source,GITHUB_WORKFLOW_SHA:rebased,GITHUB_RUN_ID:'1',GITHUB_RUN_ATTEMPT:'1'}
+    return spawnSync('bash',[resolve('scripts/release/select-source.sh')],{cwd:dir,env,encoding:'utf8'})
+  }
+  assert.notEqual(select('workflow_dispatch',rebased,side).status,0)
+  assert.equal(g('rev-parse','HEAD'),rebased)
+  assert.equal(select('workflow_dispatch',rebased,merged).status,0)
+  assert.equal(g('rev-parse','HEAD'),merged)
+  assert.notEqual(select('pull_request',merged,'',rebased).status,0)
+  assert.equal(select('pull_request',merged,'',side).status,0)
+  assert.equal(g('rev-parse','HEAD'),side)
 })
 const cert='a'.repeat(64)
 function approval(actual) {
@@ -212,7 +231,16 @@ test('real admission, release and promotion over loopback with disposable histor
   const server=createServer(async(req,res)=>{
     const url=new URL(req.url,'http://localhost')
     const path=url.pathname.slice(('/repos/'+repo).length)
-    const send=obj=>res.end(Buffer.isBuffer(obj)?obj:JSON.stringify(obj))
+    const send=obj=>{
+      res.setHeader('X-Content-Type-Options','nosniff')
+      if(Buffer.isBuffer(obj)) {
+        res.setHeader('Content-Type','application/octet-stream')
+        res.end(obj)
+      } else {
+        res.setHeader('Content-Type','application/json')
+        res.end(JSON.stringify(obj))
+      }
+    }
     const parts=[]
     for await (const chunk of req) parts.push(chunk)
     const bytes=Buffer.concat(parts)
@@ -280,6 +308,7 @@ test('real admission, release and promotion over loopback with disposable histor
   assert((await call('admit',{},true)).includes('expected merge='+source+' actual='+head))
   pr.merge_commit_sha=source
   assert.match(await call('admit',{ENABLED:'false'}),/release WARN .*verification only/)
+  assert(read(dir+'/output').includes('source='+source+'\n'))
   await call('publish',{CLEARANCE:''},true)
   mkdirSync(out)
   for(const name of [...Object.values(packages).map(([n])=>n),'notices.zip','corresponding-source.zip'])

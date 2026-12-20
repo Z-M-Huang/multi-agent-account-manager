@@ -37,6 +37,6 @@ for location in archive mounted; do
   contents="$tmp/$location/$name/Contents"
   inspect "$contents"
   codesign --verify --deep --strict "$tmp/$location/$name"
-  lipo -verify_arch arm64 x86_64 "$contents/MacOS/diehao-fork"
+  lipo "$contents/MacOS/diehao-fork" -verify_arch arm64 x86_64
   diff -r src-tauri/legal "$contents/Resources/legal"
 done

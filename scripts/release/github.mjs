@@ -209,7 +209,7 @@ async function main() {
   if(r.duplicate) log('WARN','duplicate',r.tag,'reuse original run',r.run)
   if(MODE==='admit') {
     if(draft) assert.equal(draft.tag_name,r.tag)
-    for(const [k,v] of Object.entries({tag:r.tag,version:r.version,build:r.build,production:production&&!r.duplicate,duplicate:!!r.duplicate})) output(k,v)
+    for(const [k,v] of Object.entries({source:r.source,tag:r.tag,version:r.version,build:r.build,production:production&&!r.duplicate,duplicate:!!r.duplicate})) output(k,v)
     if(!production) log('WARN','verification only, no uploads')
     return
   }
