@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+// Modified by Z-M-Huang for the independent Diehao fork.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";

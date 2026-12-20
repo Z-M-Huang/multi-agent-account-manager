@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 export const english = {
   "界面语言": "Language",
   "跟随系统": "System default",
