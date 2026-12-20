@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,12 +7,10 @@ use tauri::AppHandle;
 use tauri::Emitter;
 use url::Url;
 
-const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
 const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
+  "https://api.github.com/repos/Z-M-Huang/multi-agent-account-manager/releases/latest";
 const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
+  "https://github.com/Z-M-Huang/multi-agent-account-manager/releases";
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
@@ -24,16 +23,6 @@ fn is_allowed_http_loopback(url: &Url) -> bool {
       .is_some_and(|h| h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost"))
 }
 
-fn server_releases_url() -> Option<String> {
-  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
-  let parsed = Url::parse(clean).ok()?;
-  if parsed.scheme() == "https" || is_allowed_http_loopback(&parsed) {
-    Some(format!("{clean}/v1/releases/latest"))
-  } else {
-    None
-  }
-}
-
 fn server_thanks_url() -> Option<String> {
   let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
   let parsed = Url::parse(clean).ok()?;
@@ -42,17 +31,6 @@ fn server_thanks_url() -> Option<String> {
   } else {
     None
   }
-}
-
-fn is_allowed_server_host(host: &str) -> bool {
-  let clean = RAW_SERVER_URL.trim();
-  if clean.is_empty() {
-    return false;
-  }
-  Url::parse(clean)
-    .ok()
-    .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host)))
-    .unwrap_or(false)
 }
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -118,40 +96,24 @@ pub struct UpdateProgressEvent {
   pub message: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct LatestManifest {
-  version: String,
-  #[serde(default)]
-  notes: String,
-  #[serde(default)]
-  pub_date: Option<String>,
-  #[serde(default)]
-  release_page_url: Option<String>,
-  #[serde(default)]
-  platforms: HashMap<String, LatestPlatformAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LatestPlatformAsset {
-  url: String,
-  #[serde(default)]
-  sha256: Option<String>,
-  #[serde(default)]
-  filename: Option<String>,
-  #[serde(default)]
-  size: Option<u64>,
-}
+const REPOSITORY: &str = "Z-M-Huang/multi-agent-account-manager";
+const ANDROID_ID: &str = "io.github.z_m_huang.diehao";
+const TARGETS: [(&str, &str, &str, &str); 6] = [
+  ("windows", "account-manager-windows-x64-setup.exe", crate::FORK_ID, "unsigned"),
+  ("macos", "account-manager-macos-universal.app.tar.gz", crate::FORK_ID, "adhoc"),
+  ("dmg", "account-manager-macos-universal.dmg", crate::FORK_ID, "unsigned"),
+  ("ios", "account-manager-ios-unsigned.ipa", crate::FORK_ID, "self-sign"),
+  ("android", "account-manager-android-universal-release.apk", ANDROID_ID, "production"),
+  ("extension", "account-manager-browser-extension.zip", "browser-extension", "unsigned"),
+];
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
   tag_name: String,
-  #[serde(default)]
-  body: Option<String>,
-  #[serde(default)]
-  published_at: Option<String>,
-  #[serde(default)]
-  html_url: Option<String>,
-  #[serde(default)]
+  html_url: String,
+  draft: bool,
+  prerelease: bool,
+  immutable: bool,
   assets: Vec<GithubAsset>,
 }
 
@@ -160,148 +122,240 @@ struct GithubAsset {
   name: String,
   browser_download_url: String,
   size: u64,
-  #[serde(default)]
-  digest: Option<String>,
+  digest: String,
 }
 
-fn clean_version(raw: &str) -> &str {
-  raw.trim().trim_start_matches(['v', 'V'])
+#[derive(Debug, Deserialize, PartialEq)]
+struct Package {
+  platform: String,
+  filename: String,
+  size: u64,
+  sha256: String,
+  id: String,
+  signing: String,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct ParsedVersion {
-  nums: Vec<u64>,
-  is_prerelease: bool,
+#[derive(Debug, Deserialize)]
+struct Download {
+  #[serde(flatten)]
+  package: Package,
+  url: String,
 }
 
-fn parse_version(raw: &str) -> ParsedVersion {
-  let no_prefix = clean_version(raw);
-  let no_build = no_prefix.split('+').next().unwrap_or(no_prefix);
-  let (core, is_prerelease) = match no_build.split_once('-') {
-    Some((c, pre)) => (c, !pre.trim().is_empty()),
-    None => (no_build, false),
-  };
-  let nums = core
-    .split('.')
-    .map(|seg| seg.trim().parse::<u64>().unwrap_or(0))
-    .collect();
-  ParsedVersion { nums, is_prerelease }
+#[derive(Debug, Deserialize)]
+struct LatestManifest {
+  receipt_sha256: String,
+  version: String,
+  build: u64,
+  tag: String,
+  source: String,
+  candidate: String,
+  notes: String,
+  pub_date: String,
+  release_page_url: String,
+  platforms: HashMap<String, Download>,
 }
 
-fn is_newer_version(current: &str, latest: &str) -> bool {
-  let c = parse_version(current);
-  let l = parse_version(latest);
-  let max_len = c.nums.len().max(l.nums.len());
-  for i in 0..max_len {
-    let cv = *c.nums.get(i).unwrap_or(&0);
-    let lv = *l.nums.get(i).unwrap_or(&0);
-    if lv != cv {
-      return lv > cv;
+#[derive(Debug, Deserialize)]
+struct Receipt {
+  repository: String,
+  tag: String,
+  version: String,
+  build: u64,
+  source: String,
+  verified: bool,
+  certificate: String,
+  files: Vec<Package>,
+}
+
+fn hex_id(value: &str, length: usize) -> bool {
+  value.len() == length && value.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn stable_version(text: &str) -> Result<semver::Version, String> {
+  let v = semver::Version::parse(text).map_err(|_| "Invalid stable version")?;
+  if !v.pre.is_empty() || !v.build.is_empty() || v.to_string() != text {
+    return Err("Expected canonical stable version".into());
+  }
+  Ok(v)
+}
+
+fn newer(current: &str, build: u64, latest: &str, next: u64) -> Result<bool, String> {
+  Ok(stable_version(latest)?.cmp_precedence(&stable_version(current)?)
+    .then_with(|| next.cmp(&build)).is_gt())
+}
+
+fn display_build(version: &str, build: u64) -> String {
+  format!("{version}+build.{build}")
+}
+
+fn sha256(bytes: &[u8]) -> String {
+  use sha2::{Digest, Sha256};
+  format!("{:x}", Sha256::digest(bytes))
+}
+
+fn parse_metadata<T: serde::de::DeserializeOwned>(name: &str, raw: &str) -> Result<T, String> {
+  serde_json::from_str(raw).map_err(|err| {
+    let reason = if err.is_syntax() { "syntax" } else if err.is_eof() { "truncated" } else { "field/type" };
+    let message = err.to_string();
+    let missing = message.strip_prefix("missing field ").and_then(|s| s.split_once(" at line")).map(|x| x.0).unwrap_or("");
+    let field = if !missing.is_empty() {
+      missing.trim_matches('`')
+    } else if err.is_data() {
+      // Restrict diagnostic keys to the public schema, never echo values from serde.
+      let line = raw.lines().nth(err.line().saturating_sub(1)).unwrap_or("");
+      let prefix = line.get(..err.column()).unwrap_or("");
+      ["receipt_sha256", "version", "build", "tag", "source", "candidate", "notes", "pub_date", "release_page_url",
+       "platforms", "repository", "verified", "certificate", "files", "platform", "filename", "size",
+       "sha256", "id", "signing", "url", "tag_name", "html_url", "draft", "prerelease", "immutable",
+       "assets", "name", "browser_download_url", "digest"].into_iter()
+        .filter_map(|key| prefix.rfind(&format!("\"{key}\"")).map(|i| (i, key)))
+        .max().map(|(_,key)| key).unwrap_or("unknown")
+    } else { "document" };
+    format!("invalid {name} {reason} field={field} line={} column={} bytes={}. Correct release metadata before retry", err.line(), err.column(), raw.len())
+  })
+}
+
+impl GithubRelease {
+  fn validate(&self) -> Result<&str, String> {
+    let version = self.tag_name.strip_prefix("fork-v").ok_or("Wrong stable tag prefix")?;
+    stable_version(version)?;
+    if self.draft || self.prerelease || !self.immutable || self.html_url != format!("{RELEASES_PAGE_URL}/tag/{}", self.tag_name) {
+      return Err("Stable release must be immutable, published and owned by this fork".into());
+    }
+    if self.assets.len() != TARGETS.len() + 8 {
+      return Err(format!("Invalid stable asset count {}", self.assets.len()));
+    }
+    for name in ["latest.json", "receipt.json", "latest.json.sig", "receipt.json.sig", "SHA256SUMS", "source.tar.gz", "notices.zip", "corresponding-source.zip"] {
+      self.asset(name)?;
+    }
+    for (_, name, _, _) in TARGETS {
+      self.asset(name)?;
+    }
+    Ok(version)
+  }
+
+  fn asset(&self, name: &str) -> Result<&GithubAsset, String> {
+    let mut files = self.assets.iter().filter(|f| f.name == name);
+    let f = files.next().ok_or_else(|| format!("Missing {name}"))?;
+    if files.next().is_some() || f.size == 0 ||
+      f.browser_download_url != format!("{RELEASES_PAGE_URL}/download/{}/{name}", self.tag_name) ||
+      !f.digest.strip_prefix("sha256:").is_some_and(|s| hex_id(s, 64)) {
+      return Err(format!("Invalid or duplicate stable asset {name}"));
+    }
+    Ok(f)
+  }
+
+  fn check_bytes(&self, name: &str, text: &str) -> Result<(), String> {
+    let f = self.asset(name)?;
+    let actual = sha256(text.as_bytes());
+    if text.len() as u64 != f.size || format!("sha256:{actual}") != f.digest {
+      return Err(format!("{name} expected {} bytes {} observed {} bytes {actual}", f.size, f.digest, text.len()));
+    }
+    Ok(())
+  }
+}
+
+fn log_update(level: &str, op: &uuid::Uuid, message: &str) {
+  crate::observability::log_event(level, "updater", &format!("op={op} {message}"));
+}
+
+const UPDATE_KEYS: &str = include_str!("../../scripts/release/update-keys.json");
+
+#[derive(Deserialize)]
+struct UpdateKeys {
+  candidate: String,
+  stable: String,
+}
+
+struct SignedMetadata {
+  manifest: String,
+  receipt: String,
+  stable_signature: String,
+  candidate_signature: String,
+}
+
+fn verify_metadata(release: &GithubRelease, docs: &SignedMetadata, pins: &str, op: &uuid::Uuid) -> Result<(), String> {
+  use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
+  use ed25519_dalek::{Signature, VerifyingKey};
+  let keys: UpdateKeys = serde_json::from_str(pins).map_err(|_| "Invalid embedded update keys. Install a reviewed build.")?;
+  if keys.stable == keys.candidate {
+    return Err("Separate candidate and stable keys required. Install a configured build.".into());
+  }
+  for (role, pin, name, text, signature) in [
+    ("stable", keys.stable, "latest.json", &docs.manifest, &docs.stable_signature),
+    ("candidate", keys.candidate, "receipt.json", &docs.receipt, &docs.candidate_signature),
+  ] {
+    release.check_bytes(name,text)?;
+    release.check_bytes(&format!("{name}.sig"),signature)?;
+    let fail = || format!("stage=authenticate role={role} asset={name} invalid signature or key. Check pinned keys and signed release metadata.");
+    let raw: [u8;32] = URL_SAFE_NO_PAD.decode(pin).map_err(|_| fail())?.try_into().map_err(|_| fail())?;
+    let key = VerifyingKey::from_bytes(&raw).map_err(|_| fail())?;
+    let sig = Signature::from_slice(&STANDARD.decode(signature).map_err(|_| fail())?).map_err(|_| fail())?;
+    key.verify_strict(text.as_bytes(),&sig).map_err(|_| fail())?;
+    log_update("INFO",op,&format!("stage=authenticate role={role} asset={name} signature verified"));
+  }
+  Ok(())
+}
+
+fn evaluate(
+  release: &GithubRelease, docs: &SignedMetadata, pins: &str, platform: &str,
+  current: &str, build: u64, op: &uuid::Uuid,
+) -> Result<UpdateCheckResult, String> {
+  let version = release.validate()?;
+  verify_metadata(release,docs,pins,op)?;
+  let m: LatestManifest = parse_metadata("latest.json", &docs.manifest)?;
+  if m.receipt_sha256 != sha256(docs.receipt.as_bytes()) {
+    return Err("Stable receipt digest mismatch. Check the promoted candidate.".into());
+  }
+  let r: Receipt = parse_metadata("receipt.json", &docs.receipt)?;
+  let prefix = format!("{}-rc.", release.tag_name);
+  let valid_rc = r.tag.strip_prefix(&prefix).is_some_and(|n| n.parse::<u64>().is_ok_and(|v| v.to_string() == n));
+  if r.repository != REPOSITORY || !valid_rc || !r.verified || !hex_id(&r.certificate, 64)
+    || m.tag != release.tag_name || m.candidate != r.tag || m.version != version || r.version != version
+    || m.build < 10001 || m.build != r.build || !hex_id(&m.source, 40) || m.source != r.source
+    || m.release_page_url != release.html_url || m.platforms.len() != TARGETS.len() || r.files.len() != TARGETS.len() + 4 {
+    return Err(format!("Release/receipt mismatch tag={} build={} receipt_build={} verified={} candidate_valid={valid_rc}", release.tag_name, m.build, r.build, r.verified));
+  }
+  for name in ["SHA256SUMS", "source.tar.gz", "notices.zip", "corresponding-source.zip"] {
+    let asset = release.asset(name)?;
+    if !r.files.iter().any(|f| f.filename == name && f.size == asset.size && asset.digest == format!("sha256:{}", f.sha256)) {
+      return Err(format!("Receipt mismatch for {name}"));
     }
   }
-  c.is_prerelease && !l.is_prerelease
-}
-
-fn is_allowed_github_host(host: &str) -> bool {
-  let lower = host.to_ascii_lowercase();
-  lower == "github.com"
-    || lower.ends_with(".github.com")
-    || lower == "githubusercontent.com"
-    || lower.ends_with(".githubusercontent.com")
-}
-
-fn validate_download_url(raw: &str) -> Result<Url, String> {
-  let parsed = Url::parse(raw.trim()).map_err(|_| "无效的更新包下载地址".to_string())?;
-  if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
-    return Err("仅允许通过 HTTPS 下载更新包".to_string());
-  }
-  let host = parsed.host_str().ok_or_else(|| "更新地址缺少主机名".to_string())?;
-  if !is_allowed_github_host(host) && !is_allowed_server_host(host) {
-    return Err(format!("不支持的更新源主机: {host}"));
-  }
-  Ok(parsed)
-}
-
-fn sanitize_filename(raw: Option<&str>, fallback: &str) -> String {
-  let base = raw
-    .unwrap_or("")
-    .rsplit(['/', '\\'])
-    .next()
-    .unwrap_or("")
-    .trim();
-  let cleaned: String = base
-    .chars()
-    .map(|c| {
-      if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-        c
-      } else {
-        '_'
-      }
-    })
-    .collect();
-  let trimmed = cleaned.trim_start_matches('.').to_string();
-  if trimmed.is_empty() || trimmed == ".." {
-    fallback.to_string()
-  } else {
-    trimmed
-  }
-}
-
-fn default_filename_for_platform(version: &str, url: &str) -> String {
-  let from_url = Url::parse(url)
-    .ok()
-    .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)));
-  if let Some(name) = from_url {
-    if !name.trim().is_empty() {
-      return sanitize_filename(Some(&name), "update.bin");
+  for (key, name, id, signing) in TARGETS {
+    let asset = release.asset(name)?;
+    let d = m.platforms.get(key).ok_or_else(|| format!("Missing platform {key}"))?;
+    let p = &d.package;
+    if p.platform != key || p.filename != name || p.id != id || p.signing != signing || p.size != asset.size
+      || d.url != asset.browser_download_url || format!("sha256:{}", p.sha256) != asset.digest || !r.files.contains(p) {
+      return Err(format!("Package mismatch platform={key} expected={name} size={} actual_size={} expected_digest={}",asset.size,p.size,asset.digest));
     }
+    log_update("INFO", op, &format!("platform={key} package={name} id={id} signing={signing} size={} sha256={}", p.size,p.sha256));
   }
-  let ver = clean_version(version);
-  match crate::platform::current_platform_name() {
-    "macos" => format!("account-manager-{ver}-macos.app.tar.gz"),
-    "windows" => format!("account-manager-{ver}-windows-setup.exe"),
-    "android" => format!("account-manager-{ver}-android.apk"),
-    "ios" => "account-manager-ios-unsigned.ipa".to_string(),
-    _ => format!("account-manager-{ver}.bin"),
-  }
+  let offer = newer(current, build, version, m.build)?;
+  let d = m.platforms.get(platform).ok_or("Unsupported fork platform")?;
+  log_update("INFO", op, &format!("source={} candidate={} current={current}+{build} latest={version}+{} offer={offer}",m.source,m.candidate,m.build));
+  Ok(UpdateCheckResult {
+    current_version: display_build(current, build),
+    latest_version: display_build(version, m.build),
+    has_update: offer,
+    release_notes: m.notes,
+    pub_date: Some(m.pub_date),
+    release_page_url: m.release_page_url,
+    download_url: Some(d.url.clone()),
+    filename: Some(d.package.filename.clone()),
+    size: Some(d.package.size),
+    sha256: Some(d.package.sha256.clone()),
+  })
 }
 
-fn select_github_asset<'a>(assets: &'a [GithubAsset], platform: &str) -> Option<&'a GithubAsset> {
-  match platform {
-    "macos" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with(".app.tar.gz"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
-      }),
-    "windows" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-      }),
-    "android" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-release.apk"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
-      }),
-    "ios" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-ios-unsigned.ipa"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".ipa"))
-      }),
-    _ => None,
+fn validate_selection(req: &InstallUpdateRequest, latest: &UpdateCheckResult) -> Result<(), String> {
+  if !latest.has_update || req.version != latest.latest_version || Some(&req.download_url) != latest.download_url.as_ref()
+    || req.sha256.is_none() || req.sha256 != latest.sha256 || req.filename.is_none() || req.filename != latest.filename {
+    return Err("Stale or invalid selection. Refresh the update check.".into());
   }
+  Ok(())
 }
 
 fn extract_sha256_digest(raw: Option<&str>) -> Option<String> {
@@ -367,116 +421,86 @@ async fn fetch_text_with_status(
   }
 }
 
-fn manifest_to_update_result(
-  _app: &AppHandle,
-  current_version: &str,
-  platform_key: &str,
-  manifest: LatestManifest,
-) -> Option<UpdateCheckResult> {
-  let latest_version = clean_version(&manifest.version).to_string();
-  if latest_version.is_empty() {
-    return None;
+async fn update_metadata(app: &AppHandle, url: &str, op: &uuid::Uuid) -> Result<(u16,String), String> {
+  let start = std::time::Instant::now();
+  log_update("INFO",op,&format!("GET {url} attempt=1 timeout=25s"));
+  let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(25),
+    fetch_text_with_status(app,url,"Diehao-Fork",Some("application/json")))
+    .await.map_err(|_| "Metadata timeout after 25s")?
+    .map_err(|_| "Metadata transport failure. Check connectivity and TLS.")?;
+  log_update("INFO",op,&format!("GET status={status} bytes={} ms={} omitted=headers,redirect,body",body.len(),start.elapsed().as_millis()));
+  if body.len() > 2 * 1024 * 1024 {
+    return Err("Metadata exceeds 2 MiB".into());
   }
-  let asset = manifest.platforms.get(platform_key);
-  let has_update = is_newer_version(current_version, &latest_version);
-  Some(UpdateCheckResult {
-    current_version: current_version.to_string(),
-    latest_version,
-    has_update,
-    release_notes: manifest.notes,
-    pub_date: manifest.pub_date,
-    download_url: asset.map(|a| a.url.clone()),
-    sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
-    filename: asset.and_then(|a| a.filename.clone()),
-    size: asset.and_then(|a| a.size),
-    release_page_url: manifest
-      .release_page_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-  })
+  Ok((status,body))
+}
+
+fn release_from_api(status: u16, text: &str) -> Result<Option<GithubRelease>, String> {
+  match status {
+    404 => Ok(None),
+    200 => parse_metadata("GitHub release",text).map(Some),
+    _ => Err(format!("GitHub release HTTP {status}")),
+  }
+}
+
+fn log_check_start(op: &uuid::Uuid, platform: &str, current: &str, build: u64) {
+  log_update("INFO",op,&format!("stage=resolve platform={platform} version={current} build={build} channel=stable GET {GITHUB_LATEST_API_URL} deadline=25s"));
+}
+
+fn checked_response(op: &uuid::Uuid, status: u16, text: &str) -> Result<Option<GithubRelease>, String> {
+  let release = release_from_api(status, text)?;
+  if release.is_none() {
+    log_update("WARN",op,"HTTP 404 no stable release published. Check again later");
+  }
+  Ok(release)
+}
+
+async fn resolve_stable(app: &AppHandle, op: &uuid::Uuid) -> Result<UpdateCheckResult, String> {
+  let current = app.package_info().version.to_string();
+  let build = option_env!("DIEHAO_BUILD").unwrap_or("0").parse::<u64>().map_err(|_| "Invalid embedded build")?;
+  let platform = crate::platform::current_platform_name();
+  log_check_start(op,platform,&current,build);
+  let (status,text) = update_metadata(app,GITHUB_LATEST_API_URL,op).await?;
+  let Some(release) = checked_response(op,status,&text)? else {
+    return Ok(UpdateCheckResult {
+      current_version: display_build(&current,build), latest_version: display_build(&current,build),
+      has_update:false, release_notes:"No stable release yet.".into(), pub_date:None,
+      download_url:None, sha256:None, filename:None, size:None, release_page_url:RELEASES_PAGE_URL.into(),
+    });
+  };
+  release.validate()?;
+  let api = &release;
+  let fetch = |name: &'static str| async move {
+    let asset = api.asset(name)?;
+    let (status,raw) = update_metadata(app,&asset.browser_download_url,op).await?;
+    if status != 200 {
+      return Err(format!("{name} HTTP {status}. Check release assets."));
+    }
+    Ok::<String,String>(raw)
+  };
+  let docs = SignedMetadata {
+    manifest: fetch("latest.json").await?,
+    receipt: fetch("receipt.json").await?,
+    stable_signature: fetch("latest.json.sig").await?,
+    candidate_signature: fetch("receipt.json.sig").await?,
+  };
+  evaluate(&release,&docs,UPDATE_KEYS,platform,&current,build,op)
+}
+
+fn record_outcome<T>(op: &uuid::Uuid, stage: &str, start: std::time::Instant, result: &Result<T,String>) {
+  let elapsed = start.elapsed().as_millis();
+  match result {
+    Ok(_) => log_update("INFO",op,&format!("stage={stage} success ms={elapsed}")),
+    Err(reason) => log_update("ERROR",op,&format!("stage={stage} failed ms={elapsed} reason={reason}")),
+  }
 }
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
-  let current_version = app.package_info().version.to_string();
-  let platform_key = crate::platform::current_platform_name();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
-
-  if let Some(srv_url) = server_releases_url() {
-    if let Ok((200..=299, body)) =
-      fetch_text_with_status(app, &srv_url, &user_agent, Some("application/json")).await
-    {
-      if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-        let manifest_val = val.get("manifest").cloned().unwrap_or(val);
-        if let Ok(manifest) = serde_json::from_value::<LatestManifest>(manifest_val) {
-          if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest)
-          {
-            return Ok(res);
-          }
-        }
-      }
-    }
-  }
-
-  if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
-  {
-    if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
-      if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest) {
-        return Ok(res);
-      }
-    }
-  }
-
-  let (status, body) = fetch_text_with_status(
-    app,
-    GITHUB_LATEST_API_URL,
-    &user_agent,
-    Some("application/vnd.github+json"),
-  )
-  .await?;
-
-  if status == 404 {
-    return Ok(UpdateCheckResult {
-      current_version: current_version.clone(),
-      latest_version: current_version,
-      has_update: false,
-      release_notes: "当前仓库尚未发布任何 GitHub Release 版本。".to_string(),
-      pub_date: None,
-      download_url: None,
-      sha256: None,
-      filename: None,
-      size: None,
-      release_page_url: RELEASES_PAGE_URL.to_string(),
-    });
-  }
-
-  if !(200..=299).contains(&status) {
-    return Err(format!("检查更新失败（GitHub API HTTP {status}）"));
-  }
-
-  let release: GithubRelease =
-    serde_json::from_str(&body).map_err(|e| format!("解析更新信息失败: {e}"))?;
-  let latest_version = clean_version(&release.tag_name).to_string();
-  let has_update = is_newer_version(&current_version, &latest_version);
-  let asset = select_github_asset(&release.assets, platform_key);
-
-  Ok(UpdateCheckResult {
-    current_version: current_version.clone(),
-    latest_version: if latest_version.is_empty() {
-      current_version
-    } else {
-      latest_version
-    },
-    has_update,
-    release_notes: release.body.unwrap_or_default(),
-    pub_date: release.published_at,
-    download_url: asset.map(|a| a.browser_download_url.clone()),
-    sha256: asset.and_then(|a| extract_sha256_digest(a.digest.as_deref())),
-    filename: asset.map(|a| a.name.clone()),
-    size: asset.map(|a| a.size),
-    release_page_url: release
-      .html_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-  })
+  let op = uuid::Uuid::new_v4();
+  let start = std::time::Instant::now();
+  let result = resolve_stable(app,&op).await;
+  record_outcome(&op,"check",start,&result);
+  result
 }
 
 #[cfg(desktop)]
@@ -646,6 +670,31 @@ fn compute_file_sha256_hex(path: &std::path::Path) -> Result<String, std::io::Er
 }
 
 #[cfg(target_os = "macos")]
+fn require_fork_bundle(path: &std::path::Path) -> Result<(), String> {
+  let op = uuid::Uuid::new_v4();
+  let start = std::time::Instant::now();
+  let result = inspect_bundle(path);
+  let reason = result.as_ref().err().map(String::as_str).unwrap_or("verified");
+  crate::observability::log_event(if result.is_ok() { "INFO" } else { "ERROR" }, "identity",
+    &format!("op={op} stage=bundle expected={} result={reason} ms={}. Verify fork installation",crate::FORK_ID,start.elapsed().as_millis()));
+  result
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_bundle(path: &std::path::Path) -> Result<(), String> {
+  if path.is_symlink() || path.file_name() != Some(std::ffi::OsStr::new("Diehao Fork.app")) {
+    return Err("Unexpected fork bundle path".into());
+  }
+  let out = std::process::Command::new("/usr/bin/plutil")
+    .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+    .arg(path.join("Contents/Info.plist")).output().map_err(|_| "Cannot read bundle identifier")?;
+  if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != crate::FORK_ID {
+    return Err("Foreign bundle identifier".into());
+  }
+  Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn find_current_app_bundle() -> Option<std::path::PathBuf> {
   let exe = std::env::current_exe().ok()?;
   let mut cur = exe.as_path();
@@ -743,44 +792,21 @@ async fn install_macos_update(
       return Err("解压更新压缩包失败".to_string());
     }
 
-    let mut found_app = None;
-    for entry in std::fs::read_dir(&extract_dir_for_task)
-      .map_err(|e| format!("扫描解压目录失败: {e}"))?
-      .flatten()
-    {
-      let p = entry.path();
-      if p.is_dir()
-        && p
-          .extension()
-          .and_then(|s| s.to_str())
-          .map(|ext| ext.eq_ignore_ascii_case("app"))
-          .unwrap_or(false)
-      {
-        found_app = Some(p);
-        break;
-      }
+    let entries = std::fs::read_dir(&extract_dir_for_task)
+      .map_err(|_| "Cannot inspect update")?
+      .collect::<Result<Vec<_>, _>>().map_err(|_| "Unreadable update entry")?;
+    if entries.len() != 1 {
+      return Err("Expected one fork bundle".into());
     }
-
-    let app_bundle = found_app.ok_or_else(|| "更新包中未找到 .app 应用目录".to_string())?;
-    let _ = std::process::Command::new("/usr/bin/xattr")
-      .args(["-dr", "com.apple.quarantine"])
-      .arg(&app_bundle)
-      .status();
+    let app_bundle = entries[0].path();
+    require_fork_bundle(&app_bundle)?;
     Ok(app_bundle)
   })
   .await
   .map_err(|e| format!("解压任务中断: {e}"))??;
 
-  let Some(current_app) = find_current_app_bundle() else {
-    open::that_detached(&extract_dir).map_err(|e| format!("打开新版本目录失败: {e}"))?;
-    let msg = "当前处于开发运行模式，已解压新版本到目录，请手动替换";
-    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-    return Ok(InstallUpdateOutcome {
-      status: "installer_launched".to_string(),
-      message: msg.to_string(),
-    });
-  };
-
+  let current_app = find_current_app_bundle().ok_or("No installed fork bundle")?;
+  require_fork_bundle(&current_app)?;
   let app_parent = current_app
     .parent()
     .ok_or_else(|| "无法定位当前应用所在目录".to_string())?;
@@ -804,13 +830,15 @@ while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
   i=$((i + 1))
 done
 backup="${dst_app}.maam-backup.$$"
-rm -rf "$backup" 2>/dev/null || true
+[ ! -e "$backup" ] || exit 1
+for app in "$src_app" "$dst_app"; do
+  [ ! -L "$app" ] && [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = "io.github.z-m-huang.diehao" ] || exit 1
+done
 if [ -e "$dst_app" ]; then
   mv "$dst_app" "$backup" || exit 1
 fi
 if mv "$src_app" "$dst_app"; then
   rm -rf "$backup" "$extract_dir" 2>/dev/null || true
-  /usr/bin/xattr -dr com.apple.quarantine "$dst_app" 2>/dev/null || true
   /usr/bin/open -n "$dst_app"
 else
   if [ -e "$backup" ] && [ ! -e "$dst_app" ]; then
@@ -896,16 +924,35 @@ pub async fn download_and_install_update(
   app: &AppHandle,
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
-  let validated_url = validate_download_url(&req.download_url)?;
-  let _guard = UpdateLockGuard::try_acquire()?;
-  let current_version = app.package_info().version.to_string();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
-  let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
-  let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
+  let op = uuid::Uuid::new_v4();
+  let start = std::time::Instant::now();
+  let result = install_selected(app, req, &op).await;
+  record_outcome(&op, "install", start, &result);
+  result
+}
 
+async fn install_selected(app: &AppHandle, req: InstallUpdateRequest, op: &uuid::Uuid)
+  -> Result<InstallUpdateOutcome, String> {
+  let _guard = UpdateLockGuard::try_acquire()?;
+  let latest = resolve_stable(app, op).await?;
+  validate_selection(&req, &latest).inspect_err(|reason| log_update("WARN", op, reason))?;
+  let validated_url = Url::parse(&req.download_url).map_err(|_| "Invalid stable URL")?;
+  let filename = req.filename.ok_or("Missing filename")?;
+  let user_agent = format!("Diehao-Fork/{}", app.package_info().version);
+  log_update("INFO", op, &format!("selected={} file={filename} size={:?} digest={:?} timeout=600s", req.version, latest.size, latest.sha256));
+  hand_off(app, validated_url, filename, user_agent, req.sha256, latest.size).await
+    .map_err(|err| {
+      let stage = if err.contains("SHA-256") { "digest" } else if err.contains("bundle") { "bundle identity" }
+        else if err.contains("size") { "size" } else { "download or installer" };
+      format!("Failed {stage}. Verify package and retry. omitted=native_error bytes={}",err.len())
+    })
+}
+
+async fn hand_off(app: &AppHandle, validated_url: Url, filename: String, user_agent: String,
+  digest: Option<String>, expected_size: Option<u64>) -> Result<InstallUpdateOutcome, String> {
   #[cfg(target_os = "android")]
   {
-    let sha = extract_sha256_digest(req.sha256.as_deref());
+    let sha = extract_sha256_digest(digest.as_deref());
     let res = crate::platform::mobile::download_and_install_apk(
       app,
       validated_url.as_str(),
@@ -935,7 +982,7 @@ pub async fn download_and_install_update(
     let (dest_path, downloaded) = match download_to_updates_cache(
       app,
       validated_url.as_str(),
-      req.sha256.as_deref(),
+      digest.as_deref(),
       &filename,
       &user_agent,
     )
@@ -948,6 +995,9 @@ pub async fn download_and_install_update(
       }
     };
 
+    if Some(downloaded) != expected_size {
+      return Err("Package size mismatch".into());
+    }
     #[cfg(target_os = "macos")]
     {
       match install_macos_update(app, &dest_path, downloaded).await {
@@ -1564,6 +1614,163 @@ pub async fn fetch_special_thanks(force: bool) -> Result<SpecialThanksInfo, Stri
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  use serde_json::{json, Value};
+
+  fn fixture(change: impl FnOnce(&mut Value, &mut Value)) -> (GithubRelease, SignedMetadata, String) {
+    let tag = "fork-v0.10.0";
+    let page = format!("{RELEASES_PAGE_URL}/tag/{tag}");
+    let mut release = GithubRelease {
+      tag_name: tag.into(), html_url: page.clone(), draft: false, prerelease: false,
+      immutable: true, assets: vec![],
+    };
+    let mut add = |name: &str, body: &str| {
+      let url = format!("{RELEASES_PAGE_URL}/download/{tag}/{name}");
+      release.assets.push(GithubAsset {
+        name: name.into(), browser_download_url: url.clone(),
+        size: body.len() as u64, digest: format!("sha256:{}", sha256(body.as_bytes())),
+      });
+      url
+    };
+    let mut files = vec![];
+    let mut platforms = json!({});
+    for (key, name, id, signing) in TARGETS {
+      let mut item = json!({"platform":key,"filename":name,"size":1,"sha256":sha256(b"x"),"id":id,"signing":signing});
+      files.push(item.clone());
+      item["url"] = json!(add(name,"x"));
+      platforms[key] = item;
+    }
+    for name in ["SHA256SUMS", "source.tar.gz", "notices.zip", "corresponding-source.zip"] {
+      add(name,"x");
+      files.push(json!({"platform":"source","filename":name,"size":1,"sha256":sha256(b"x"),"id":"source","signing":"unsigned"}));
+    }
+    let mut m = json!({"version":"0.10.0","build":10002,"source":"a".repeat(40),"tag":tag,
+      "candidate":"fork-v0.10.0-rc.1","notes":"omitted-test-marker","pub_date":"2026-12-20",
+      "release_page_url":page,"platforms":platforms});
+    let mut r = json!({"repository":REPOSITORY,"tag":m["candidate"],"version":m["version"],"build":10002,
+      "source":m["source"],"verified":true,"certificate":"c".repeat(64),"files":files});
+    change(&mut m,&mut r);
+    let receipt = r.to_string();
+    if m.get("receipt_sha256").is_none() {
+      m["receipt_sha256"] = json!(sha256(receipt.as_bytes()));
+    }
+    let manifest = m.to_string();
+    let signed = std::process::Command::new("node")
+      .current_dir(env!("CARGO_MANIFEST_DIR"))
+      .args(["--input-type=module","-e",r#"
+        import {generateKeyPairSync} from 'node:crypto'
+        import {signer} from '../scripts/release/signatures.mjs'
+        const pins={}, signatures={}
+        for(const [role,bytes] of [['stable',process.argv[1]],['candidate',process.argv[2]]]) {
+          const {privateKey,publicKey}=generateKeyPairSync('ed25519')
+          pins[role]=publicKey.export({format:'jwk'}).x
+          signatures[role]=signer(publicKey,privateKey.export({format:'pem',type:'pkcs8'}),role)(bytes)
+        }
+        console.log(JSON.stringify({pins,signatures}))
+      "#,&manifest,&receipt]).output().unwrap();
+    assert!(signed.status.success(),"Node fixture signing failed");
+    let data: Value = serde_json::from_slice(&signed.stdout).unwrap();
+    let stable_signature = data["signatures"]["stable"].as_str().unwrap().to_owned();
+    let candidate_signature = data["signatures"]["candidate"].as_str().unwrap().to_owned();
+    add("latest.json.sig",&stable_signature);
+    add("receipt.json.sig",&candidate_signature);
+    add("latest.json",&manifest);
+    add("receipt.json",&receipt);
+    (release,SignedMetadata { manifest,receipt,stable_signature,candidate_signature },data["pins"].to_string())
+  }
+
+  #[test]
+  fn stable_only_and_fresh_selection() {
+    let op = uuid::Uuid::new_v4();
+    let check = |(api,m,r): &(GithubRelease,SignedMetadata,String)| evaluate(api,m,r,"android","0.10.0",10001,&op);
+    let mut valid = fixture(|_,_| {});
+    let latest = check(&valid).unwrap();
+    assert!(latest.has_update);
+    assert!(!newer("0.10.0",10002,"0.10.0",10002).unwrap());
+    assert!(!newer("0.10.0",10003,"0.10.0",10002).unwrap());
+    assert!(newer("0.9.5",10003,"0.10.0",10002).unwrap());
+    let mut req = InstallUpdateRequest {version:latest.latest_version.clone(),
+      download_url:latest.download_url.clone().unwrap(),filename:latest.filename.clone(),sha256:latest.sha256.clone()};
+    validate_selection(&req,&latest).unwrap();
+    req.version = "0.10.0+build.10001".into();
+    assert!(validate_selection(&req,&latest).is_err());
+    assert!(release_from_api(404,"").unwrap().is_none());
+    assert!(release_from_api(403,"").is_err());
+    assert!(check(&fixture(|_,r| r["build"] = json!(10001))).is_err());
+    assert!(check(&fixture(|m,_| m["platforms"]["android"]["signing"] = json!("unsigned"))).is_err());
+    assert!(check(&fixture(|m,_| m["platforms"]["ios"]["url"] = json!("https://example.org"))).is_err());
+    valid.0.assets[0].digest.clear();
+    assert!(check(&valid).is_err());
+    let mut altered = fixture(|_,_| {});
+    altered.1.manifest.push(' ');
+    assert!(check(&altered).unwrap_err().contains("expected"));
+  }
+
+  #[test]
+  fn authenticated_metadata_required() {
+    let op = uuid::Uuid::new_v4();
+    let (mut api,mut docs,pins) = fixture(|_,_| {});
+    let check = |api: &GithubRelease,docs: &SignedMetadata,pins: &str| evaluate(api,docs,pins,"windows","0.10.0",10001,&op);
+    assert!(check(&api,&docs,r#"{"candidate":"","stable":""}"#).is_err());
+    let keys: UpdateKeys = serde_json::from_str(&pins).unwrap();
+    let swapped = json!({"candidate":keys.stable,"stable":keys.candidate}).to_string();
+    assert!(check(&api,&docs,&swapped).unwrap_err().contains("role=stable"));
+    for (name,role) in [("receipt.json","candidate"),("latest.json","stable")] {
+      let text = if role=="stable" { &mut docs.manifest } else { &mut docs.receipt };
+      let original = text.clone();
+      text.push(' ');
+      let asset = api.assets.iter_mut().find(|a| a.name==name).unwrap();
+      asset.size = text.len() as u64;
+      asset.digest = format!("sha256:{}",sha256(text.as_bytes()));
+      assert!(check(&api,&docs,&pins).unwrap_err().contains(&format!("role={role}")));
+      if role=="candidate" {
+        docs.receipt = original;
+        let asset = api.assets.iter_mut().find(|a| a.name==name).unwrap();
+        asset.size = docs.receipt.len() as u64;
+        asset.digest = format!("sha256:{}",sha256(docs.receipt.as_bytes()));
+      }
+    }
+    api.assets.retain(|a| a.name!="latest.json.sig");
+    assert!(api.validate().is_err());
+    let (api,docs,pins) = fixture(|m,_| m["receipt_sha256"]=json!("0".repeat(64)));
+    assert!(check(&api,&docs,&pins).unwrap_err().contains("receipt digest mismatch"));
+  }
+
+  #[test]
+  fn diagnostic_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::observability::init(tmp.path().join(crate::FORK_ID));
+    let op = uuid::Uuid::new_v4();
+    let start = std::time::Instant::now();
+    let first = uuid::Uuid::new_v4();
+    log_check_start(&first,"windows","0.10.0",10001);
+    assert!(checked_response(&first,404,"omitted-test-marker").unwrap().is_none());
+    log_check_start(&op,"windows","0.10.0",10001);
+    let (api,m,r) = fixture(|m,_| m["build"] = json!("omitted-test-marker"));
+    let result = evaluate(&api,&m,&r,"windows","0.10.0",10001,&op);
+    assert!(result.is_err());
+    record_outcome(&op,"check",start,&result);
+    let (logs,_) = crate::observability::read_sanitized_logs(256*1024);
+    let lines: Vec<_> = logs.lines().filter(|line| line.contains(&op.to_string())).collect();
+    assert!(logs.lines().any(|line| line.contains(&first.to_string()) && line.contains("[WARN]") && line.contains("HTTP 404")));
+    assert!(lines.iter().any(|line| line.contains("platform=windows version=0.10.0 build=10001") && line.contains(GITHUB_LATEST_API_URL)));
+    assert!(lines.iter().any(|line| line.contains("[ERROR]") && line.contains("stage=check failed ms=")
+      && line.contains("invalid latest.json") && line.contains("field=build") && line.contains("Correct release metadata")));
+    assert!(!logs.contains("omitted-test-marker"));
+    println!("{logs}");
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn fork_identity_rejects_other_bundle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Diehao Fork.app");
+    std::fs::create_dir_all(app.join("Contents")).unwrap();
+    for id in ["com.ldjx.accountmanager",crate::FORK_ID] {
+      std::fs::write(app.join("Contents/Info.plist"),format!("<plist><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>")).unwrap();
+      assert_eq!(require_fork_bundle(&app).is_ok(),id == crate::FORK_ID);
+    }
+  }
 
   #[test]
   fn parse_special_thanks_and_qq_avatar_fallback() {

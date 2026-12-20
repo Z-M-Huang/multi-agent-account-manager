@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::storage::ComputerUseSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

@@ -1,6 +1,6 @@
 {
   "identifier": "manager-local-only",
-  "description": "Grant account management commands strictly to the local manager webview",
+  "description": "Modified by Z-M-Huang for the independent Diehao fork. Grant account management commands strictly to the local manager webview",
   "local": true,
   "windows": ["main", "manager"],
   "webviews": ["manager"],

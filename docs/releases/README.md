@@ -1,0 +1,46 @@
+# Testing and stable releases
+
+[Home](../../README.md) · [简体中文](README.zh-CN.md)
+
+Publishing is disabled. [Issue #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) tracks production Android signing and upgrade checks. Every PR merged to main, including documentation, triggers verification. Run Build installers manually on main for a dry run. Verification uploads nothing. The unsigned Android release APK cannot be installed. A disposable key signs only a copy. macOS uses ad hoc signing, Windows is unsigned and iOS requires self-signing. The browser companion ships separately.
+
+## Before activation
+
+1. Complete the [distribution review](../licensing/README.md). Verify platform IDs, side-by-side installation, relaunch, sign-in conflicts, same-version upgrades and uninstall on devices. Check that upstream data survives. Exclude private overlays.
+2. Protect main and tags. Review old branches and historical workflows. Have an administrator enable and record immutable releases. Keep administration access outside Actions.
+3. Put the four secrets below only in a main-restricted fork-signing environment. Set the two repository variables to lowercase SHA-256 values for the certificate and clearance file. Treat intermediate artifacts as public. Retain them for one day.
+4. Set FORK_RELEASES_ENABLED to true only after separate approval. Missing prerequisites block publication.
+
+```text
+ANDROID_KEYSTORE_BASE64
+ANDROID_KEYSTORE_PASSWORD
+ANDROID_KEY_ALIAS
+ANDROID_KEY_PASSWORD
+
+ANDROID_CERT_SHA256
+FORK_CLEARANCE_SHA256
+```
+
+## Operate the channel
+
+The first line is 0.10.0. Build numbers are 10000 plus first-parent distance from 905958d. The RC suffix is distance from the preceding boundary minus one. Gaps are normal. Stable advances the patch. A maintainer can choose a higher release_base on main with start-prerelease.yml. In release.yml enter source_rc such as fork-v0.10.0-rc.2. Only the newest verified build on the active line can advance. Promotion reuses its files. The updater reads only this fork’s stable channel.
+
+The writer queue accepts 100 pending runs. Reconcile merged PRs, SHAs, run IDs, attempts and drafts. Dispatch release-rc.yml on main with pr and merge only for missing work. Stop on conflicting hashes, lost proof or inconsistent immutability. Never move tags or overwrite assets. The separate manual sync image requires FORK_DOCKER_CLEARED_SHA equal to the main SHA and version_tag such as v1.2.3. Latest is optional. Deployment examples reference upstream images.
+
+## Diagnose failures
+
+Filter Actions job logs by merge SHA and attempt within 90 days. In Settings choose Export local logs and filter by operation ID. Collect before rotation, as the export includes only the 256 KiB tail. Reconstruct source, expected and observed values, elapsed time, result and remedy. Missing records leave the outcome uncertain.
+
+```sh
+gh run view RUN_ID --repo Z-M-Huang/multi-agent-account-manager --log | rg -F 'release'
+rg -F '[updater]' diehao-diag-*.txt | rg -F 'op=ID'
+rg -F '[identity]' diehao-diag-*.txt | rg -F 'op=ID'
+```
+
+## Update signatures
+
+Before activation, provision two different Ed25519 key pairs offline. Commit only their public JWK `x` values (32 bytes, unpadded base64url) in `scripts/release/update-keys.json` under `candidate` and `stable`. Review the change and renew clearance. Empty pins allow verification builds but prevent publication and update offers.
+
+Keep each PKCS#8 PEM private key in its own protected GitHub environment restricted to main. Put `CANDIDATE_ED25519_PRIVATE_KEY` in `fork-candidate-signing` and `STABLE_ED25519_PRIVATE_KEY` in `fork-stable-signing`. Require maintainer approval for stable signing. Never expose these keys to PRs. Android signing remains separate.
+
+The candidate signs the exact bytes of `receipt.json`. Promotion verifies that signature and the files, then signs `latest.json` including the receipt SHA-256. Both detached `.sig` files use standard base64. The app verifies both roles before offering and installing. On mismatch stop publication, check the pinned keys and original assets, and keep existing releases intact. For a lost or compromised key, disable publishing, revoke access and distribute a separately verified build with reviewed replacement pins. Reconcile history before reactivation.

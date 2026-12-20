@@ -1,0 +1,371 @@
+# Modified by Z-M-Huang for the independent Diehao fork.
+name: Build installers
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: true
+      production:
+        type: boolean
+        default: false
+      version:
+        type: string
+        default: '0.10.0'
+      build:
+        type: string
+        default: '10001'
+    outputs:
+      windows:
+        value: ${{ jobs.windows.outputs.artifact }}
+      macos:
+        value: ${{ jobs.macos.outputs.artifact }}
+      android:
+        value: ${{ jobs.android.outputs.artifact }}
+      ios:
+        value: ${{ jobs.ios.outputs.artifact }}
+      extension:
+        value: ${{ jobs.extension.outputs.artifact }}
+permissions:
+  contents: read
+env:
+  DIEHAO_BUILD: ${{ inputs.build || '10001' }}
+  VERSION: ${{ inputs.version || '0.10.0' }}
+  PRODUCTION: ${{ inputs.production || false }}
+  CLEARANCE: ${{ vars.FORK_CLEARANCE_SHA256 }}
+  ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+jobs:
+  windows:
+    name: Windows
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 70
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMITTED_SOURCE: ${{ inputs.source }}
+        run: bash scripts/release/select-source.sh
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --prefix scripts/release --ignore-scripts
+      - shell: bash
+        env:
+          EXPECTED: ${{ inputs.source || github.sha }}
+          ENABLED: ${{ vars.FORK_RELEASES_ENABLED }}
+        run: |
+          [[ $(git rev-parse HEAD) == "$EXPECTED" ]]
+          if [[ "$PRODUCTION" == true ]]; then
+            [[ "$ENABLED" == true && "$GITHUB_REPOSITORY" == Z-M-Huang/multi-agent-account-manager && "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_REF" == */.github/workflows/release-rc.yml@refs/heads/main ]]
+          fi
+          mkdir out
+          node scripts/release/prepare.mjs windows
+          node scripts/release/stamp.mjs
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - run: npm ci
+      - run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+      - run: npm run build
+      - shell: bash
+        run: |
+          set -eo pipefail
+          # Tauri embeds Common Controls v6 in binaries, but Cargo's library tests need their own manifest.
+          dependency="type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+          export CARGO_ENCODED_RUSTFLAGS="-Clink-arg=/MANIFEST:EMBED"$'\x1f'"-Clink-arg=/MANIFESTDEPENDENCY:$dependency"
+          cargo test --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --locked --lib fork_identity -- --nocapture | tee "$RUNNER_TEMP/tests"
+          grep -E 'test result: ok. [1-9][0-9]* passed' "$RUNNER_TEMP/tests"
+      - run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
+      - run: ./scripts/release/windows.ps1
+      - shell: bash
+        run: node --input-type=module -e "import {filesIn} from './scripts/release/policy.mjs'; console.log('release Windows',filesIn('out'))"
+      - id: upload
+        if: inputs.production && vars.FORK_RELEASES_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+  macos:
+    name: macOS
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 70
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMITTED_SOURCE: ${{ inputs.source }}
+        run: bash scripts/release/select-source.sh
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --prefix scripts/release --ignore-scripts
+      - shell: bash
+        env:
+          EXPECTED: ${{ inputs.source || github.sha }}
+          ENABLED: ${{ vars.FORK_RELEASES_ENABLED }}
+        run: |
+          [[ $(git rev-parse HEAD) == "$EXPECTED" ]]
+          if [[ "$PRODUCTION" == true ]]; then
+            [[ "$ENABLED" == true && "$GITHUB_REPOSITORY" == Z-M-Huang/multi-agent-account-manager && "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_REF" == */.github/workflows/release-rc.yml@refs/heads/main ]]
+          fi
+          mkdir out
+          node scripts/release/prepare.mjs macos
+          node scripts/release/stamp.mjs
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: npm ci
+      - run: node scripts/fetch-sing-box.mjs --targets aarch64-apple-darwin,x86_64-apple-darwin
+      - run: npm run build
+      - shell: bash
+        run: |
+          set -eo pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib fork_identity -- --nocapture | tee "$RUNNER_TEMP/tests"
+          grep -E 'test result: ok. [1-9][0-9]* passed' "$RUNNER_TEMP/tests"
+      - run: cargo clean --manifest-path src-tauri/Cargo.toml --profile dev
+      - run: npm run tauri -- build --target universal-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
+      - run: bash scripts/release/apple.sh macos
+      - shell: bash
+        run: node --input-type=module -e "import {filesIn} from './scripts/release/policy.mjs'; console.log('release macOS',filesIn('out'))"
+      - id: upload
+        if: inputs.production && vars.FORK_RELEASES_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+  android:
+    name: Android
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 36.0.0
+      SINGBOX_ANDROID_ABIS: arm64-v8a
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_PANIC: abort
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMITTED_SOURCE: ${{ inputs.source }}
+        run: bash scripts/release/select-source.sh
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --prefix scripts/release --ignore-scripts
+      - shell: bash
+        env:
+          EXPECTED: ${{ inputs.source || github.sha }}
+          ENABLED: ${{ vars.FORK_RELEASES_ENABLED }}
+        run: |
+          [[ $(git rev-parse HEAD) == "$EXPECTED" ]]
+          if [[ "$PRODUCTION" == true ]]; then
+            [[ "$ENABLED" == true && "$GITHUB_REPOSITORY" == Z-M-Huang/multi-agent-account-manager && "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_REF" == */.github/workflows/release-rc.yml@refs/heads/main ]]
+          fi
+          mkdir out
+          node scripts/release/prepare.mjs android
+          node scripts/release/stamp.mjs
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - run: npm ci
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - run: node scripts/sync-android-resources.mjs
+      - run: mkdir -p src-tauri/gen/android/app/src/main/assets && cp -R src-tauri/legal src-tauri/gen/android/app/src/main/assets/
+      - name: Pin Android compileSdk/targetSdk to 36
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
+          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
+          if "isMinifyEnabled = true" not in txt:
+              txt = txt.replace(
+                  'getByName("release") {',
+                  'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
+                  1,
+              )
+          if "useLegacyPackaging = true" not in txt:
+              txt = txt.replace(
+                  "    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    compileOptions {",
+                  1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - run: npm run tauri -- android build --apk --target aarch64 --ci
+      - run: bash scripts/release/android.sh inspect
+      - shell: bash
+        run: node --input-type=module -e "import {filesIn} from './scripts/release/policy.mjs'; console.log('release Android',filesIn('unsigned'))"
+      - id: upload
+        if: inputs.production && vars.FORK_RELEASES_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+  ios:
+    name: iOS (Unsigned IPA)
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMITTED_SOURCE: ${{ inputs.source }}
+        run: bash scripts/release/select-source.sh
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --prefix scripts/release --ignore-scripts
+      - shell: bash
+        env:
+          EXPECTED: ${{ inputs.source || github.sha }}
+          ENABLED: ${{ vars.FORK_RELEASES_ENABLED }}
+        run: |
+          [[ $(git rev-parse HEAD) == "$EXPECTED" ]]
+          if [[ "$PRODUCTION" == true ]]; then
+            [[ "$ENABLED" == true && "$GITHUB_REPOSITORY" == Z-M-Huang/multi-agent-account-manager && "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_REF" == */.github/workflows/release-rc.yml@refs/heads/main ]]
+          fi
+          mkdir out
+          node scripts/release/prepare.mjs ios
+          node scripts/release/stamp.mjs
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios
+      - run: npm ci
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Ensure iOS CLI dependencies
+        run: |
+          for pkg in xcodegen libimobiledevice cocoapods; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+      - run: bash scripts/build-ios-ipa.sh
+      - run: bash scripts/release/apple.sh ios
+      - shell: bash
+        run: node --input-type=module -e "import {filesIn} from './scripts/release/policy.mjs'; console.log('release iOS (Unsigned IPA)',filesIn('out'))"
+      - id: upload
+        if: inputs.production && vars.FORK_RELEASES_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ios-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+  extension:
+    name: Browser extension
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMITTED_SOURCE: ${{ inputs.source }}
+        run: bash scripts/release/select-source.sh
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --prefix scripts/release --ignore-scripts
+      - shell: bash
+        env:
+          EXPECTED: ${{ inputs.source || github.sha }}
+          ENABLED: ${{ vars.FORK_RELEASES_ENABLED }}
+        run: |
+          [[ $(git rev-parse HEAD) == "$EXPECTED" ]]
+          if [[ "$PRODUCTION" == true ]]; then
+            [[ "$ENABLED" == true && "$GITHUB_REPOSITORY" == Z-M-Huang/multi-agent-account-manager && "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_REF" == */.github/workflows/release-rc.yml@refs/heads/main ]]
+          fi
+          mkdir out
+          node scripts/release/prepare.mjs extension
+          node scripts/release/stamp.mjs
+      - run: |
+          cp -R src-tauri/legal browser-extension/
+          zip -qr out/account-manager-browser-extension.zip browser-extension -x '*.map'
+          unzip -q out/*.zip -d "$RUNNER_TEMP/inspect"
+          diff -r src-tauri/legal "$RUNNER_TEMP/inspect/browser-extension/legal"
+          cmp browser-extension/manifest.json "$RUNNER_TEMP/inspect/browser-extension/manifest.json"
+          (cd src-tauri && zip -qr ../out/notices.zip legal)
+      - shell: bash
+        run: node --input-type=module -e "import {filesIn} from './scripts/release/policy.mjs'; console.log('release Browser extension',filesIn('out'))"
+      - id: upload
+        if: inputs.production && vars.FORK_RELEASES_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: extension-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1

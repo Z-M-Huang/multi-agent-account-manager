@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by Z-M-Huang for the independent Diehao fork.
 set -euo pipefail
 
 unset HOMEBREW_ASK
@@ -35,9 +36,13 @@ import re
 import sys
 
 path = pathlib.Path(sys.argv[1])
-app_version = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))["version"]
+config = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+app_version = config["version"]
+build_version = config["bundle"]["iOS"].get("bundleVersion", app_version)
 text = path.read_text(encoding="utf-8")
 orig = text
+if not re.search(r'(?m)^\s*PRODUCT_BUNDLE_IDENTIFIER:\s*["\']?' + re.escape(config["identifier"]) + r'["\']?\s*$', text):
+    raise SystemExit("Stale Apple project. Initialize iOS in a fresh checkout.")
 
 text = re.sub(
     r"(?m)^(\s*CFBundleShortVersionString:\s*).*$",
@@ -46,7 +51,7 @@ text = re.sub(
 )
 text = re.sub(
     r"(?m)^(\s*CFBundleVersion:\s*).*$",
-    rf'\1"{app_version}"',
+    rf'\1"{build_version}"',
     text,
 )
 
@@ -65,11 +70,12 @@ for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "li
         if anchor in text:
             text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
-text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
+text = re.sub(r"(?m)^([ \t]*PRODUCT_NAME:).*$", r"\1 DiehaoFork", text)
+text = re.sub(r"(?m)^([ \t]*CFBundleDisplayName:).*$", r"\1 Diehao Fork", text)
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDisplayName: Diehao Fork\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
@@ -185,6 +191,7 @@ if ! plutil -p "$APP_PATH/Info.plist" | grep -q "CFBundleIcons"; then
   exit 1
 fi
 
+if [[ -d src-tauri/legal ]]; then cp -R src-tauri/legal "$APP_PATH/legal"; fi
 mkdir -p "$PAYLOAD_DIR"
 cp -R "$APP_PATH" "$PAYLOAD_DIR/"
 APP_BASENAME="$(basename "$APP_PATH")"

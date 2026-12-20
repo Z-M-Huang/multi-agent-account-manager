@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use super::*;
 
 pub(super) const INLINE_LIMIT: usize = 15 * 1024 * 1024;

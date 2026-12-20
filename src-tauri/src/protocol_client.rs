@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::storage::GroupMediaAttachment;
 use base64::Engine as _;
 use std::collections::HashMap;

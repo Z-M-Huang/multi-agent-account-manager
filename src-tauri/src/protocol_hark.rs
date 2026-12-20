@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::protocol_client::{
   build_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
   ProtocolReply, SubmissionCheckpoint,

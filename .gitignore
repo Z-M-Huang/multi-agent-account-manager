@@ -1,3 +1,4 @@
+# Modified by Z-M-Huang for the independent Diehao fork.
 node_modules
 dist
 dist-ssr
@@ -31,3 +32,4 @@ src-tauri/src/extensions_local/
 src-tauri/capabilities/extensions-local.json
 src-tauri/tauri.desktop.pro.conf.json
 src/extensions/local/
+.codex

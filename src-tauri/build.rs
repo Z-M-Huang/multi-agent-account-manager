@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
   "select_provider",

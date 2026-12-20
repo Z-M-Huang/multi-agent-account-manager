@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "叠号",
+  "productName": "Diehao Fork",
   "version": "0.9.5",
-  "identifier": "com.ldjx.accountmanager",
+  "identifier": "io.github.z-m-huang.diehao",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -41,6 +41,10 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
-  }
+    ],
+    "publisher": "Z-M-Huang",
+    "homepage": "https://github.com/Z-M-Huang/multi-agent-account-manager",
+    "longDescription": "Modified by Z-M-Huang for the independent Diehao fork. This configuration uses a separate application identity and installation name."
+  },
+  "mainBinaryName": "diehao-fork"
 }

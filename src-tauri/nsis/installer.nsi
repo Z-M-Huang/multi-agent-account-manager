@@ -1,3 +1,4 @@
+; Modified by Z-M-Huang for the independent Diehao fork.
 Unicode true
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -40,7 +41,7 @@ ${StrLoc}
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
-!define INSTALLDIRNAME "Diehao"
+!define INSTALLDIRNAME "Diehao Fork"
 !define VERSION "{{version}}"
 !define VERSIONWITHBUILD "{{version_with_build}}"
 !define HOMEPAGE "{{homepage}}"
@@ -77,6 +78,8 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var ReinstallDir
+Var ReinstallProof
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -182,6 +185,52 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
+
+!macro RequireForkInstall DIR
+  ReadINIStr $R8 "${DIR}\.diehao-install.ini" "app" "id"
+  ${If} $R8 != "${BUNDLEID}"
+  ${OrIfNot} ${FileExists} "${DIR}\${MAINBINARYNAME}.exe"
+    SetErrorLevel 32
+    Abort "Diehao Fork cannot modify an installation with a different identity."
+  ${EndIf}
+!macroend
+
+Function GuardForkTarget
+  ; The in-place uninstaller removes both ownership files but preserves user files.
+  ${If} $ReinstallDir != ""
+  ${AndIf} $INSTDIR == $ReinstallDir
+  ${AndIf} ${FileExists} "$ReinstallProof"
+  ${AndIfNot} ${FileExists} "$INSTDIR\.diehao-install.ini"
+  ${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+    Return
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\*.*"
+    FindFirst $R7 $R8 "$INSTDIR\*"
+    ${While} $R8 != ""
+      ${If} $R8 != "."
+      ${AndIf} $R8 != ".."
+        FindClose $R7
+        !insertmacro RequireForkInstall "$INSTDIR"
+        Return
+      ${EndIf}
+      FindNext $R7 $R8
+    ${EndWhile}
+    FindClose $R7
+  ${EndIf}
+FunctionEnd
+
+Function ClearReinstallProof
+  ${If} $ReinstallProof != ""
+    Delete "$ReinstallProof"
+    StrCpy $ReinstallProof ""
+  ${EndIf}
+  StrCpy $ReinstallDir ""
+FunctionEnd
+
+Function .onGUIEnd
+  Call ClearReinstallProof
+FunctionEnd
 
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
@@ -363,15 +412,22 @@ Function PageLeaveReinstall
   ${EndIf}
 
   reinst_uninstall:
+    Call GuardForkTarget
     HideWindow
     ClearErrors
 
     ${If} $WixMode = 1
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ExecWait '$R1' $0
+      Abort "Diehao Fork has no legacy MSI installations."
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+      !insertmacro RequireForkInstall "$4"
+      Call ClearReinstallProof
+      ClearErrors
+      GetTempFileName $ReinstallProof "$4"
+      ${If} ${Errors}
+        Abort "Cannot preserve the verified installation directory."
+      ${EndIf}
+      StrCpy $R1 '"$4\uninstall.exe"'
       ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
@@ -383,7 +439,8 @@ Function PageLeaveReinstall
     ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
 
     ${If} $0 <> 0
-    ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${OrIf} ${FileExists} "$4\${MAINBINARYNAME}.exe"
+      Call ClearReinstallProof
       ; User cancelled wix uninstaller? return to select un/reinstall page
       ${If} $WixMode = 1
       ${AndIf} $0 = 1602
@@ -400,13 +457,12 @@ Function PageLeaveReinstall
       Abort
     ${EndIf}
 
-    ; The NSIS uninstaller was run in place (`_?=`), so it cannot delete itself
-    ; and the install directory, clean them up here once the uninstall succeeded
+    ; The NSIS uninstaller was run in place (`_?=`), so it cannot delete itself.
     ; https://nsis.sourceforge.io/Docs/Chapter3.html#:~:text=path%20contains%20spaces.-,3.2.3%20Examples,-installer.exe%20/NCRC
     ${If} $WixMode = 0
     ${AndIf} $4 != ""
       Delete "$4\uninstall.exe"
-      RMDir "$4"
+      StrCpy $ReinstallDir "$4"
     ${EndIf}
     ${If} $INSTDIR == "$LOCALAPPDATA\${PRODUCTNAME}"
       StrCpy $INSTDIR "$LOCALAPPDATA\${INSTALLDIRNAME}"
@@ -689,6 +745,8 @@ Section WebView2
 SectionEnd
 
 Section Install
+  Call GuardForkTarget
+  Call ClearReinstallProof
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
@@ -731,6 +789,7 @@ Section Install
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
 
+  WriteINIStr "$INSTDIR\.diehao-install.ini" "app" "id" "${BUNDLEID}"
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -743,11 +802,11 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
   !endif
 
-  ; Remove old main binary if it doesn't match new main binary name
+  ; This fork has never shipped a different binary name.
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
   ${If} $OldMainBinaryName != ""
   ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
-    Delete "$INSTDIR\$OldMainBinaryName"
+    StrCpy $OldMainBinaryName ""
   ${EndIf}
 
   ; Save current MAINBINARYNAME for future updates
@@ -830,6 +889,7 @@ Function un.onInit
 FunctionEnd
 
 Section Uninstall
+  !insertmacro RequireForkInstall "$INSTDIR"
 
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
     !insertmacro NSIS_HOOK_PREUNINSTALL
@@ -842,6 +902,7 @@ Section Uninstall
     Sleep 300
   ${EndIf}
 
+  Delete "$INSTDIR\.diehao-install.ini"
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"

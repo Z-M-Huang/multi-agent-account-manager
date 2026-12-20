@@ -1,71 +1,51 @@
+# Modified by Z-M-Huang for the independent Diehao fork.
 name: Build Sync Server Docker
-
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version_tag:
-        description: Optional version tag (e.g. v0.6.1)
         type: string
-        default: ""
-        required: false
+        required: true
       tag_latest:
-        description: Also tag as latest
         type: boolean
-        default: true
-        required: false
-
+        default: false
 permissions:
   contents: read
   packages: write
-
 jobs:
   docker:
-    name: Docker (linux/amd64, linux/arm64)
+    if: github.repository == 'Z-M-Huang/multi-agent-account-manager' && github.ref == 'refs/heads/main' && vars.FORK_DOCKER_CLEARED_SHA == github.sha
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          VERSION: ${{ inputs.version_tag }}
+          LATEST: ${{ inputs.tag_latest }}
+        run: |
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          image=ghcr.io/z-m-huang/diehao-sync-server
+          tags="$image:$VERSION"
+          if [[ $LATEST == true ]]; then tags="$tags,$image:latest"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - id: norm
-        run: |
-          raw="${{ inputs.version_tag }}"
-          raw="${raw#refs/tags/}"
-          raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
-          semver="${raw#[vV]}"
-          echo "raw_tag=$raw" >> "$GITHUB_OUTPUT"
-          echo "semver_tag=$semver" >> "$GITHUB_OUTPUT"
-
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/ldjx7/diehao-sync-server
-          tags: |
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-            type=raw,value=${{ steps.norm.outputs.raw_tag }},enable=${{ steps.norm.outputs.raw_tag != '' }}
-            type=raw,value=${{ steps.norm.outputs.semver_tag }},enable=${{ steps.norm.outputs.semver_tag != '' && steps.norm.outputs.semver_tag != steps.norm.outputs.raw_tag }}
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' || inputs.tag_latest == true }}
-
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ./sync-server
           file: ./sync-server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
