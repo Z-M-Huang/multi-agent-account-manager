@@ -8796,6 +8796,41 @@ impl FollowupMedia {
   pub(crate) fn record_bytes(&mut self, bytes: &[u8]) -> bool {
     self.0.insert(Sha256::digest(bytes).into())
   }
+
+  // A history snapshot can show only the first of several asynchronous files.
+  // Deliver each new attachment once without treating it as the end of the turn.
+  fn publish(
+    &mut self,
+    tx: &tokio::sync::mpsc::UnboundedSender<MuseFollowupEvent>,
+    last_text: &mut String,
+    text: &str,
+    mut media: Vec<GroupMediaAttachment>,
+  ) -> Result<(), tokio::sync::mpsc::error::SendError<MuseFollowupEvent>> {
+    media.retain(|item| self.record(item));
+    if !media.is_empty() || (!text.is_empty() && text != last_text) {
+      if !text.is_empty() {
+        text.clone_into(last_text);
+      }
+      tx.send(MuseFollowupEvent::Completed { text: text.to_owned(), media })?;
+    }
+    Ok(())
+  }
+}
+
+// Compare history against history. Rendering removes sandbox image links and
+// replaces widget placeholders, so the displayed text is not a polling cursor.
+fn followup_snapshot_due(
+  last_raw: &mut String,
+  raw: &str,
+  has_new_seq: bool,
+  media_due: bool,
+) -> bool {
+  let raw = raw.trim();
+  if !has_new_seq && !media_due && raw.len() <= last_raw.len() + 4 {
+    return false;
+  }
+  raw.clone_into(last_raw);
+  true
 }
 
 fn followup_media_due(
@@ -8831,6 +8866,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
   let mut history = MuseMediaPoll { history_limit: Some(40), ..Default::default() };
   let mut baseline_max_seq = None;
   let mut last_emitted_text = initial_reply_text.trim().to_string();
+  let mut last_raw_text = last_emitted_text.clone();
   let mut attempted_media_keys: HashSet<String> = HashSet::new();
   let mut retry_pending = false;
 
@@ -8852,7 +8888,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
       }
     }
     first_tick = false;
-    if *cancel_rx.borrow() {
+    if *cancel_rx.borrow() || tx.is_closed() || tokio::time::Instant::now() >= deadline {
       break;
     }
 
@@ -8908,10 +8944,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
     let raw_text = extract_muse_reply_text_from_entries_with_options(&turn_entries, false);
     let cands = extract_muse_media_from_entries(&turn_entries);
     let media_due = followup_media_due(&cands, &attempted_media_keys, retry_pending);
-    let text_grew = !raw_text.trim().is_empty()
-      && raw_text.trim() != last_emitted_text.as_str()
-      && raw_text.trim().len() > last_emitted_text.len() + 4;
-    if !has_new_seq && !media_due && !text_grew {
+    if !followup_snapshot_due(&mut last_raw_text, &raw_text, has_new_seq, media_due) {
       continue;
     }
     for cand in &cands {
@@ -8967,24 +9000,8 @@ pub(crate) async fn run_muse_session_followup_watcher(
     state.reply_text = strip_muse_sandbox_markdown_placeholders(&state.reply_text);
     state.reply_text = apply_muse_widget_replacements(&state.reply_text, &state.widgets, true);
 
-    let final_text = state.reply_text.trim().to_string();
-    let has_video = state.media.iter().any(|m| m.kind.eq_ignore_ascii_case("video"));
-    state.media.retain(|item| emitted_media.record(item));
-    let media_improved = !state.media.is_empty();
-    let text_improved = !final_text.is_empty() && final_text != last_emitted_text;
-
-    if media_improved || text_improved {
-      last_emitted_text = final_text.clone();
-      let still_expecting_video = muse_text_mentions_media_kind(&final_text) == Some("video")
-        && muse_text_promises_async_media(&final_text)
-        && !has_video;
-      let _ = tx.send(MuseFollowupEvent::Completed {
-        text: final_text,
-        media: state.media,
-      });
-      if media_improved && !still_expecting_video && !retry_pending {
-        break;
-      }
+    if emitted_media.publish(&tx, &mut last_emitted_text, state.reply_text.trim(), state.media).is_err() {
+      break;
     }
   }
 }
@@ -11090,6 +11107,50 @@ mod tests {
     assert_eq!(turn[0]["seq"], 5);
     history.as_array_mut().unwrap().push(serde_json::json!({"role":"user","node_id":"next","seq":6}));
     assert!(muse_followup_turn(&history, "current").is_none());
+  }
+
+  #[test]
+  fn unchanged_sandbox_links_only_retry_while_unresolved() {
+    let first = "Done ![image](sandbox://workspace/a.png)";
+    let mut raw = "Done".to_string();
+    let mut attempted = HashSet::new();
+    let mut due = |text: &str, retry| {
+      let files = collect_markdown_relative_daemon_images(text);
+      let media_due = followup_media_due(&files, &attempted, retry);
+      attempted.extend(files.into_iter().map(|file| file.dedup_key));
+      followup_snapshot_due(&mut raw, text, false, media_due)
+    };
+    assert!(due(first, false));
+    assert!(due(first, true));
+    assert_eq!(strip_muse_sandbox_markdown_placeholders(first), "Done");
+    assert!(!due(first, false));
+    let both = format!("{first} ![image](sandbox://workspace/b.png)");
+    assert!(due(&both, false));
+    assert!(!due(&both, false));
+  }
+
+  #[test]
+  fn followup_keeps_delivering_staggered_images_without_repeating_the_first() {
+    let image = |url: &str| serde_json::from_value::<GroupMediaAttachment>(
+      serde_json::json!({"kind":"image","url":url})
+    ).unwrap();
+    let first = image("data:image/png;base64,YQ==");
+    let second = image("data:image/png;base64,Yg==");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut seen = FollowupMedia::default();
+    let mut last = "Generating images".to_string();
+    for snapshot in [vec![first.clone()], vec![first.clone()], vec![first.clone(), second.clone()]] {
+      assert!(seen.publish(&tx, &mut last, "Generating images", snapshot).is_ok());
+    }
+    for expected in [first, second] {
+      let Ok(MuseFollowupEvent::Completed { media, .. }) = rx.try_recv() else {
+        panic!("missing follow-up image");
+      };
+      assert_eq!(media, [expected]);
+    }
+    assert!(rx.try_recv().is_err());
+    drop(rx);
+    assert!(seen.publish(&tx, &mut last, "Finished", vec![]).is_err());
   }
 
   #[test]
