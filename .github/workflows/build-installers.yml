@@ -12,7 +12,7 @@ on:
         default: false
       version:
         type: string
-        default: '0.10.0'
+        default: '1.0.0'
       build:
         type: string
         default: '10001'
@@ -31,7 +31,7 @@ permissions:
   contents: read
 env:
   DIEHAO_BUILD: ${{ inputs.build || '10001' }}
-  VERSION: ${{ inputs.version || '0.10.0' }}
+  VERSION: ${{ inputs.version || '1.0.0' }}
   PRODUCTION: ${{ inputs.production || false }}
   CLEARANCE: ${{ vars.FORK_CLEARANCE_SHA256 }}
   ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}

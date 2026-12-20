@@ -33,6 +33,7 @@ jobs:
       - run: node --test scripts/release/*.test.mjs
       - run: npm ci
       - run: npm run build
+      - run: node --test scripts/release/app-check.mjs
   updater:
     name: Updater tests
     runs-on: macos-15

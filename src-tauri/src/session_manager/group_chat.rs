@@ -885,6 +885,7 @@ impl SessionManager {
       let _ = crate::desktop_tools::take_group_followup_attachments(&m.id);
     }
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     if is_group_view {
       Self::set_group_window_title(app, next_title.as_deref());
@@ -1415,6 +1416,7 @@ impl SessionManager {
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     Ok(snap)
   }
@@ -1463,6 +1465,7 @@ impl SessionManager {
       }
     }
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     locked
       .group_context_synced

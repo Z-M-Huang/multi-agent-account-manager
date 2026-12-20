@@ -23,7 +23,9 @@ FORK_CLEARANCE_SHA256
 
 ## Operate the channel
 
-The first line is 0.10.0. Build numbers are 10000 plus first-parent distance from 905958d. The RC suffix is distance from the preceding boundary minus one. Gaps are normal. Stable advances the patch. A maintainer can choose a higher release_base on main with start-prerelease.yml. In release.yml enter source_rc such as fork-v0.10.0-rc.2. Only the newest verified build on the active line can advance. Promotion reuses its files. The updater reads only this fork’s stable channel.
+Source checkouts track upstream 0.9.6. The first release build is stamped 1.0.0. GitHub displays v1.0.0 for tag `fork-v1.0.0`. The next patch is 1.0.1. Install the first stable build manually from [fork releases](https://github.com/Z-M-Huang/multi-agent-account-manager/releases) if your copy still checks upstream or lacks the two public keys. The upstream website continues to serve upstream downloads.
+
+Build numbers are 10000 plus first-parent distance from 905958d. The RC suffix is distance from the preceding boundary minus one. Gaps are normal. Stable advances the patch. A maintainer can choose a higher release_base on main with start-prerelease.yml. In release.yml enter source_rc such as fork-v1.0.0-rc.2. Only the newest verified build on the active line can advance. Promotion reuses its files. The updater reads only this fork’s stable channel.
 
 The writer queue accepts 100 pending runs. Reconcile merged PRs, SHAs, run IDs, attempts and drafts. Dispatch release-rc.yml on main with pr and merge only for missing work. Stop on conflicting hashes, lost proof or inconsistent immutability. Never move tags or overwrite assets. The separate manual sync image requires FORK_DOCKER_CLEARED_SHA equal to the main SHA and version_tag such as v1.2.3. Latest is optional. Deployment examples reference upstream images.
 

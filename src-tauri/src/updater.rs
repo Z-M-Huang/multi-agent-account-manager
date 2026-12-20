@@ -1104,10 +1104,10 @@ fn fallback_community_qr() -> CommunityQrInfo {
     wechat_qr_data_url: None,
     qr2_data_url: None,
     wechat_qr2_data_url: None,
-    wechat_id: "1134249277".to_string(),
-    qq_group2: "1130656944".to_string(),
+    wechat_id: "550964438".to_string(),
+    qq_group2: "1138663613".to_string(),
     telegram_url: COMMUNITY_TELEGRAM_URL.to_string(),
-    group_tip: "1群已满可加2群：QQ 2群 1130656944 / 1群 1134249277，或扫码加入微信群 / Telegram 群组。".to_string(),
+    group_tip: "1/2群已满可加3群：QQ 3群 1138663613，或扫码加入微信 3群 / 添加作者 QQ 550964438 或个人微信。".to_string(),
     github_url: COMMUNITY_DISCUSSIONS_URL.to_string(),
     updated_at: None,
     source: "fallback".to_string(),
@@ -1468,6 +1468,9 @@ fn build_thanks_base(cfg: &RemoteThanksConfig, source: &str) -> SpecialThanksInf
 }
 
 fn fallback_special_thanks() -> SpecialThanksInfo {
+  #[cfg(not(test))]
+  let cfg = RemoteThanksConfig::default();
+  #[cfg(test)]
   let cfg = serde_json::from_str::<RemoteThanksConfig>(include_str!("../../thanks.json"))
     .unwrap_or_default();
   let mut info = build_thanks_base(&cfg, "fallback");
@@ -1618,7 +1621,7 @@ mod tests {
   use serde_json::{json, Value};
 
   fn fixture(change: impl FnOnce(&mut Value, &mut Value)) -> (GithubRelease, SignedMetadata, String) {
-    let tag = "fork-v0.10.0";
+    let tag = "fork-v1.0.0";
     let page = format!("{RELEASES_PAGE_URL}/tag/{tag}");
     let mut release = GithubRelease {
       tag_name: tag.into(), html_url: page.clone(), draft: false, prerelease: false,
@@ -1644,8 +1647,8 @@ mod tests {
       add(name,"x");
       files.push(json!({"platform":"source","filename":name,"size":1,"sha256":sha256(b"x"),"id":"source","signing":"unsigned"}));
     }
-    let mut m = json!({"version":"0.10.0","build":10002,"source":"a".repeat(40),"tag":tag,
-      "candidate":"fork-v0.10.0-rc.1","notes":"omitted-test-marker","pub_date":"2026-12-20",
+    let mut m = json!({"version":"1.0.0","build":10002,"source":"a".repeat(40),"tag":tag,
+      "candidate":"fork-v1.0.0-rc.1","notes":"omitted-test-marker","pub_date":"2026-12-20",
       "release_page_url":page,"platforms":platforms});
     let mut r = json!({"repository":REPOSITORY,"tag":m["candidate"],"version":m["version"],"build":10002,
       "source":m["source"],"verified":true,"certificate":"c".repeat(64),"files":files});
@@ -1680,19 +1683,55 @@ mod tests {
   }
 
   #[test]
+  fn fork_channel_rejects_foreign_or_unpublished_releases() {
+    assert_eq!(GITHUB_LATEST_API_URL,
+      "https://api.github.com/repos/Z-M-Huang/multi-agent-account-manager/releases/latest");
+    let (mut api, docs, pins) = fixture(|_,_| {});
+    let op = uuid::Uuid::new_v4();
+    let check = |api: &GithubRelease| evaluate(api,&docs,&pins,"windows","0.9.6",0,&op);
+    let offer = check(&api).unwrap();
+    assert!(offer.has_update);
+    assert_eq!(offer.latest_version, "1.0.0+build.10002");
+    assert_eq!(offer.release_page_url,
+      "https://github.com/Z-M-Huang/multi-agent-account-manager/releases/tag/fork-v1.0.0");
+    let mut request = InstallUpdateRequest {version:offer.latest_version.clone(),
+      download_url:offer.download_url.clone().unwrap(),filename:offer.filename.clone(),sha256:offer.sha256.clone()};
+    request.download_url = request.download_url.replace("Z-M-Huang", "ldjx7");
+    assert!(validate_selection(&request,&offer).is_err());
+    api.draft = true;
+    assert!(check(&api).is_err());
+    api.draft = false;
+    api.prerelease = true;
+    assert!(check(&api).is_err());
+    api.prerelease = false;
+    api.immutable = false;
+    assert!(check(&api).is_err());
+    api.immutable = true;
+    let original = api.html_url.clone();
+    api.html_url = original.replace("Z-M-Huang","ldjx7");
+    assert!(check(&api).is_err());
+    api.html_url = original;
+    let asset = &mut api.assets[0];
+    asset.browser_download_url = asset.browser_download_url.replace("Z-M-Huang","ldjx7");
+    assert!(check(&api).is_err());
+    let (other, docs, pins) = fixture(|_,r| r["repository"]=json!("ldjx7/multi-agent-account-manager"));
+    assert!(evaluate(&other,&docs,&pins,"macos","0.9.6",0,&op).is_err());
+  }
+
+  #[test]
   fn stable_only_and_fresh_selection() {
     let op = uuid::Uuid::new_v4();
-    let check = |(api,m,r): &(GithubRelease,SignedMetadata,String)| evaluate(api,m,r,"android","0.10.0",10001,&op);
+    let check = |(api,m,r): &(GithubRelease,SignedMetadata,String)| evaluate(api,m,r,"android","1.0.0",10001,&op);
     let mut valid = fixture(|_,_| {});
     let latest = check(&valid).unwrap();
     assert!(latest.has_update);
-    assert!(!newer("0.10.0",10002,"0.10.0",10002).unwrap());
-    assert!(!newer("0.10.0",10003,"0.10.0",10002).unwrap());
-    assert!(newer("0.9.5",10003,"0.10.0",10002).unwrap());
+    assert!(!newer("1.0.0",10002,"1.0.0",10002).unwrap());
+    assert!(!newer("1.0.0",10003,"1.0.0",10002).unwrap());
+    assert!(newer("0.9.5",10003,"1.0.0",10002).unwrap());
     let mut req = InstallUpdateRequest {version:latest.latest_version.clone(),
       download_url:latest.download_url.clone().unwrap(),filename:latest.filename.clone(),sha256:latest.sha256.clone()};
     validate_selection(&req,&latest).unwrap();
-    req.version = "0.10.0+build.10001".into();
+    req.version = "1.0.0+build.10001".into();
     assert!(validate_selection(&req,&latest).is_err());
     assert!(release_from_api(404,"").unwrap().is_none());
     assert!(release_from_api(403,"").is_err());
@@ -1710,7 +1749,7 @@ mod tests {
   fn authenticated_metadata_required() {
     let op = uuid::Uuid::new_v4();
     let (mut api,mut docs,pins) = fixture(|_,_| {});
-    let check = |api: &GithubRelease,docs: &SignedMetadata,pins: &str| evaluate(api,docs,pins,"windows","0.10.0",10001,&op);
+    let check = |api: &GithubRelease,docs: &SignedMetadata,pins: &str| evaluate(api,docs,pins,"windows","1.0.0",10001,&op);
     assert!(check(&api,&docs,r#"{"candidate":"","stable":""}"#).is_err());
     let keys: UpdateKeys = serde_json::from_str(&pins).unwrap();
     let swapped = json!({"candidate":keys.stable,"stable":keys.candidate}).to_string();
@@ -1743,17 +1782,17 @@ mod tests {
     let op = uuid::Uuid::new_v4();
     let start = std::time::Instant::now();
     let first = uuid::Uuid::new_v4();
-    log_check_start(&first,"windows","0.10.0",10001);
+    log_check_start(&first,"windows","1.0.0",10001);
     assert!(checked_response(&first,404,"omitted-test-marker").unwrap().is_none());
-    log_check_start(&op,"windows","0.10.0",10001);
+    log_check_start(&op,"windows","1.0.0",10001);
     let (api,m,r) = fixture(|m,_| m["build"] = json!("omitted-test-marker"));
-    let result = evaluate(&api,&m,&r,"windows","0.10.0",10001,&op);
+    let result = evaluate(&api,&m,&r,"windows","1.0.0",10001,&op);
     assert!(result.is_err());
     record_outcome(&op,"check",start,&result);
     let (logs,_) = crate::observability::read_sanitized_logs(256*1024);
     let lines: Vec<_> = logs.lines().filter(|line| line.contains(&op.to_string())).collect();
     assert!(logs.lines().any(|line| line.contains(&first.to_string()) && line.contains("[WARN]") && line.contains("HTTP 404")));
-    assert!(lines.iter().any(|line| line.contains("platform=windows version=0.10.0 build=10001") && line.contains(GITHUB_LATEST_API_URL)));
+    assert!(lines.iter().any(|line| line.contains("platform=windows version=1.0.0 build=10001") && line.contains(GITHUB_LATEST_API_URL)));
     assert!(lines.iter().any(|line| line.contains("[ERROR]") && line.contains("stage=check failed ms=")
       && line.contains("invalid latest.json") && line.contains("field=build") && line.contains("Correct release metadata")));
     assert!(!logs.contains("omitted-test-marker"));

@@ -23,7 +23,9 @@ FORK_CLEARANCE_SHA256
 
 ## 操作
 
-起始版本 0.10.0，构建号为 10000 加从 905958d 开始的第一父提交距离。候选序号为距上个边界的距离减一。允许跳号。稳定版后补丁号增加。维护者可在 main 通过 start-prerelease.yml 的 release_base 选择更高版本。通过 release.yml 的 source_rc（如 fork-v0.10.0-rc.2）仅提升当前版本已验证的最新构建，复用原文件。更新程序只读取本分支的稳定版。
+源码版本跟随上游 0.9.6，首个发行构建写入 1.0.0。GitHub 显示 v1.0.0，标签为 `fork-v1.0.0`。下一个补丁版本为 1.0.1。若旧版仍检查上游版本或缺少两个公钥，请从[本分支发布页](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)手动安装首个稳定版。上游网站仍提供上游版本。
+
+构建号为 10000 加从 905958d 开始的第一父提交距离。候选序号为距上个边界的距离减一。允许跳号。稳定版后补丁号增加。维护者可在 main 通过 start-prerelease.yml 的 release_base 选择更高版本。通过 release.yml 的 source_rc（如 fork-v1.0.0-rc.2）仅提升当前版本已验证的最新构建，复用原文件。更新程序只读取本分支的稳定版。
 
 写入队列最多等待 100 项。检查合并 PR、提交、运行 ID、尝试次数和草稿。仅在确定缺失时用 release-rc.yml 的 pr 和 merge 参数从 main 补发。摘要、原文件证明或不可变状态冲突时停止，禁止改标签和覆盖文件。同步服务器镜像另行批准，FORK_DOCKER_CLEARED_SHA 必须等于 main 提交，手动填写 version_tag（如 v1.2.3），latest 可选。部署示例引用上游镜像。
 
