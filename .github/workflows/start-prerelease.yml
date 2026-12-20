@@ -1,0 +1,46 @@
+# Modified by Z-M-Huang for the independent Diehao fork.
+name: Start prerelease line
+on:
+  workflow_dispatch:
+    inputs:
+      release_base:
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.event_name == 'pull_request_target' && format('dispatch-{0}', github.run_id) || 'fork-release-writer' }}
+  queue: max
+  cancel-in-progress: false
+env:
+  ENABLED: ${{ vars.FORK_RELEASES_ENABLED }}
+  CLEARANCE: ${{ vars.FORK_CLEARANCE_SHA256 }}
+  ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+jobs:
+  line:
+    if: github.repository == 'Z-M-Huang/multi-agent-account-manager' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        run: echo "release event=$GITHUB_SHA source=$(git rev-parse HEAD) workflow=$GITHUB_WORKFLOW_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --prefix scripts/release --ignore-scripts
+      - run: mkdir out
+      - run: node scripts/release/github.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: line
+          BASE: ${{ inputs.release_base }}
