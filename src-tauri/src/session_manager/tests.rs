@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
   use super::*;
   use crate::storage::save_store_atomic;
 
@@ -2508,4 +2509,41 @@
     let preview = cached[0].text_preview.as_deref().unwrap_or("");
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[cfg(any(desktop, target_os = "android"))]
+  #[test]
+  fn fork_identity_accepts_only_live_local_returns_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("omitted-test-marker").join(crate::FORK_ID);
+    crate::observability::init(path.clone());
+    #[cfg(desktop)]
+    assert!(crate::platform::check_cue_owner(Some("omitted-test-marker"), "fork").is_err());
+    let mut state = PendingCueLoginState::default();
+    let now = std::time::Instant::now();
+    for (key, expires_at) in [("old", now), ("current", now + BROWSER_LOGIN_TIMEOUT)] {
+      state.nonces.insert(key.into(), PendingCueLogin {
+        uuid: Uuid::new_v4().to_string(), operation: Uuid::new_v4(),
+        expires_at, waiter: tokio::sync::oneshot::channel().0,
+      });
+    }
+    for state_value in [None, Some("omitted-test-marker"), Some("old")] {
+      assert!(state.take_matching(state_value).is_err());
+      assert!(state.nonces.contains_key("current"));
+    }
+    assert!(state.take_matching(Some("current")).is_ok());
+    assert!(state.take_matching(Some("current")).is_err());
+    let (logs, _) = crate::observability::read_sanitized_logs(256*1024);
+    #[cfg(desktop)]
+    assert!(logs.lines().any(|line| line.contains("[WARN] [identity] op=") &&
+      line.contains("stage=cue-handler") && line.contains(crate::FORK_ID) &&
+      line.contains("foreign owner. Use manual sign-in")));
+    for reason in ["missing state", "unknown or repeated state", "expired request"] {
+      assert!(logs.lines().any(|line| line.contains("[WARN] [identity] op=") &&
+        line.contains(reason) && line.contains("Retry sign-in")));
+    }
+    assert!(!logs.contains("omitted-test-marker"));
+    println!("{logs}");
+    tmp.close().unwrap();
+    assert!(!path.exists());
   }

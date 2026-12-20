@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::group_transport;
 use crate::group_transport::ResolvedMemberTransport;
 use crate::note_agent;
@@ -39,7 +40,7 @@ use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
-pub const APP_TITLE: &str = "叠号";
+pub const APP_TITLE: &str = "Diehao Fork";
 const MAX_GROUP_MEMBERS: usize = 30;
 const BROWSER_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
@@ -607,6 +608,7 @@ type CueLoginWaiter = tokio::sync::oneshot::Sender<Result<ManagerSnapshot, Strin
 
 #[cfg(any(desktop, target_os = "android"))]
 struct PendingCueLogin {
+  operation: Uuid,
   uuid: String,
   expires_at: std::time::Instant,
   waiter: CueLoginWaiter,
@@ -616,6 +618,25 @@ struct PendingCueLogin {
 #[derive(Default)]
 struct PendingCueLoginState {
   nonces: HashMap<String, PendingCueLogin>,
+}
+
+#[cfg(any(desktop, target_os = "android"))]
+impl PendingCueLoginState {
+  fn take_matching(&mut self, nonce: Option<&str>) -> Result<PendingCueLogin, &'static str> {
+    self.take_live(nonce).inspect_err(|reason| {
+      crate::observability::log_event("WARN", "identity",
+        &format!("op={} cue callback rejected: {reason}. Retry sign-in", Uuid::new_v4()));
+    })
+  }
+
+  fn take_live(&mut self, nonce: Option<&str>) -> Result<PendingCueLogin, &'static str> {
+    let nonce = nonce.filter(|s| !s.is_empty()).ok_or("missing state")?;
+    let pending = self.nonces.remove(nonce).ok_or("unknown or repeated state")?;
+    if pending.expires_at <= std::time::Instant::now() {
+      return Err("expired request");
+    }
+    Ok(pending)
+  }
 }
 
 struct PendingHarkLogin {
@@ -2870,14 +2891,6 @@ impl SessionManager {
       if let Err(err) = self.sync_singbox_runtime(app).await {
         let mut locked = self.inner.lock().await;
         locked.notice = Some(err);
-      }
-      #[cfg(any(target_os = "macos", windows))]
-      {
-        let mgr_cue = Arc::clone(self);
-        let app_cue = app.clone();
-        tauri::async_runtime::spawn(async move {
-          let _ = mgr_cue.ensure_cue_listener(&app_cue).await;
-        });
       }
       {
         let bridge_cfg = {

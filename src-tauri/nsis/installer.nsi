@@ -1,3 +1,4 @@
+; Modified by Z-M-Huang for the independent Diehao fork.
 Unicode true
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -40,7 +41,7 @@ ${StrLoc}
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
-!define INSTALLDIRNAME "Diehao"
+!define INSTALLDIRNAME "Diehao Fork"
 !define VERSION "{{version}}"
 !define VERSIONWITHBUILD "{{version_with_build}}"
 !define HOMEPAGE "{{homepage}}"
@@ -182,6 +183,31 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
+
+!macro RequireForkInstall DIR
+  ReadINIStr $R8 "${DIR}\.diehao-install.ini" "app" "id"
+  ${If} $R8 != "${BUNDLEID}"
+  ${OrIfNot} ${FileExists} "${DIR}\${MAINBINARYNAME}.exe"
+    SetErrorLevel 32
+    Abort "Diehao Fork cannot modify an installation with a different identity."
+  ${EndIf}
+!macroend
+
+Function GuardForkTarget
+  ${If} ${FileExists} "$INSTDIR\*.*"
+    FindFirst $R7 $R8 "$INSTDIR\*"
+    ${While} $R8 != ""
+      ${If} $R8 != "."
+      ${AndIf} $R8 != ".."
+        FindClose $R7
+        !insertmacro RequireForkInstall "$INSTDIR"
+        Return
+      ${EndIf}
+      FindNext $R7 $R8
+    ${EndWhile}
+    FindClose $R7
+  ${EndIf}
+FunctionEnd
 
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
@@ -363,15 +389,16 @@ Function PageLeaveReinstall
   ${EndIf}
 
   reinst_uninstall:
+    Call GuardForkTarget
     HideWindow
     ClearErrors
 
     ${If} $WixMode = 1
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ExecWait '$R1' $0
+      Abort "Diehao Fork has no legacy MSI installations."
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+      !insertmacro RequireForkInstall "$4"
+      StrCpy $R1 '"$4\uninstall.exe"'
       ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
@@ -689,6 +716,7 @@ Section WebView2
 SectionEnd
 
 Section Install
+  Call GuardForkTarget
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
@@ -731,6 +759,7 @@ Section Install
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
 
+  WriteINIStr "$INSTDIR\.diehao-install.ini" "app" "id" "${BUNDLEID}"
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -743,11 +772,11 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
   !endif
 
-  ; Remove old main binary if it doesn't match new main binary name
+  ; This fork has never shipped a different binary name.
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
   ${If} $OldMainBinaryName != ""
   ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
-    Delete "$INSTDIR\$OldMainBinaryName"
+    StrCpy $OldMainBinaryName ""
   ${EndIf}
 
   ; Save current MAINBINARYNAME for future updates
@@ -830,6 +859,7 @@ Function un.onInit
 FunctionEnd
 
 Section Uninstall
+  !insertmacro RequireForkInstall "$INSTDIR"
 
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
     !insertmacro NSIS_HOOK_PREUNINSTALL
@@ -842,6 +872,7 @@ Section Uninstall
     Sleep 300
   ${EndIf}
 
+  Delete "$INSTDIR\.diehao-install.ini"
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"

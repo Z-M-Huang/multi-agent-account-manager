@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 import AuthenticationServices
 import Foundation
 import Photos
@@ -1300,7 +1301,11 @@ public class AccountSessionPlugin: Plugin {
   }
 
   @objc public func getDeviceIdentity(_ invoke: Invoke) {
-    let service = "com.ldjx.accountmanager.device"
+    guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
+      invoke.reject("Missing application identity")
+      return
+    }
+    let service = "\(bundleID).diehao-fork.device"
     let account = "stable_device_id"
     let stableId = Self.loadOrCreateKeychainDeviceId(service: service, account: account)
     DispatchQueue.main.async {

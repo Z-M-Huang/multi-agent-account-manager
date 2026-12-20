@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 #[cfg(desktop)]
 use std::path::Path;
 #[cfg(desktop)]
@@ -4576,26 +4577,41 @@ pub fn focus_main_window(app: &tauri::AppHandle) {
   }
 }
 
+#[cfg(desktop)]
+pub(crate) fn check_cue_owner(current: Option<&str>, expected: &str) -> Result<(), String> {
+  if current.is_some_and(|owner| owner != expected) {
+    crate::observability::log_event("WARN", "identity",
+      &format!("op={} stage=cue-handler id={} foreign owner. Use manual sign-in",uuid::Uuid::new_v4(),crate::FORK_ID));
+    return Err("Another app handles Cue links. Use manual sign-in. / 回调由其他应用处理，请手动登录。".into());
+  }
+  Ok(())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn fork_identity_respects_foreign_handler() {
+  assert!(check_cue_owner(Some("other"), "fork").is_err());
+  assert!(check_cue_owner(Some("fork"), "fork").is_ok());
+  assert!(check_cue_owner(None, "fork").is_ok());
+}
+
 #[cfg(target_os = "macos")]
 fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), String> {
-  const RELAY_MARKER: &str = "v4";
+  use objc2_app_kit::NSWorkspace;
+  use objc2_foundation::{NSString, NSURL};
+  let relay_dir = app_data_dir.join("cue-relay");
+  let relay_app = relay_dir.join("Diehao Fork.app");
+  let scheme = NSURL::URLWithString(&NSString::from_str("cuedev://login"))
+    .ok_or("Cannot construct Cue scheme")?;
+  if let Some(handler) = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&scheme) {
+    let owner = handler.path().ok_or("Unknown Cue handler. Use manual sign-in.")?.to_string();
+    check_cue_owner(Some(&owner), relay_app.to_str().ok_or("Invalid relay path")?)?;
+  }
+  const RELAY_MARKER: &str = "fork-1";
   let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
   let _ = std::fs::create_dir_all(app_data_dir);
 
-  for legacy_name in ["DiehaoRelay.app", "CueLoginRelay.app"] {
-    let legacy = app_data_dir.join(legacy_name);
-    if legacy.exists() {
-      let _ = std::process::Command::new(lsreg)
-        .args(["-u"])
-        .arg(&legacy)
-        .output();
-      let _ = std::fs::remove_dir_all(&legacy);
-    }
-  }
-
-  let relay_dir = app_data_dir.join("cue-relay");
-  let _ = std::fs::create_dir_all(&relay_dir);
-  let relay_app = relay_dir.join("叠号.app");
+  std::fs::create_dir_all(&relay_dir).map_err(|_| "Cannot create fork relay directory")?;
   let plist_path = relay_app.join("Contents/Info.plist");
   let marker_path = relay_app.join("Contents/Resources/relay-version");
   if relay_app.exists()
@@ -4638,9 +4654,9 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   let url_types_json =
     r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
   let plutil_args: [&[&str]; 5] = [
-    &["-replace", "CFBundleIdentifier", "-string", "com.ldjx.accountmanager.cue-relay"],
-    &["-replace", "CFBundleName", "-string", "叠号"],
-    &["-replace", "CFBundleDisplayName", "-string", "叠号"],
+    &["-replace", "CFBundleIdentifier", "-string", "io.github.z-m-huang.diehao.cue-relay"],
+    &["-replace", "CFBundleName", "-string", "Diehao Fork"],
+    &["-replace", "CFBundleDisplayName", "-string", "Diehao Fork"],
     &["-replace", "LSUIElement", "-bool", "true"],
     &["-replace", "CFBundleURLTypes", "-json", url_types_json],
   ];
@@ -4688,6 +4704,31 @@ fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), Str
   const CREATE_NO_WINDOW: u32 = 0x0800_0000;
   let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
   let cmd_val = format!("\"{}\" --cue-callback \"%1\"", exe.display());
+
+  use windows::core::HSTRING;
+  use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+  use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+  for (root, path, field) in [
+    (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\cuedev\UserChoice", "ProgId"),
+    (HKEY_CLASSES_ROOT, r"cuedev\shell\open\command", ""),
+  ] {
+    let mut buffer = [0u16; 32768];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    let result = unsafe {
+      RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(field), RRF_RT_REG_SZ,
+        None, Some(buffer.as_mut_ptr().cast()), Some(&mut size))
+    };
+    if matches!(result, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+      continue;
+    }
+    result.ok().map_err(|_| "Cannot verify Cue handler. Use manual sign-in.")?;
+    let value = String::from_utf16_lossy(&buffer[..size as usize / 2]);
+    check_cue_owner(Some(value.trim_end_matches('\0')), if field.is_empty() { &cmd_val } else { "cuedev" })?;
+    if field.is_empty() {
+      return Ok(());
+    }
+  }
 
   let cmds: [&[&str]; 3] = [
     &["add", r"HKCU\Software\Classes\cuedev", "/ve", "/d", "URL:Cue Auth Callback", "/f"],
@@ -4745,9 +4786,9 @@ where
 
   let data_dir = app_data_dir.to_path_buf();
   let callback_handler = std::sync::Arc::new(on_callback);
+  ensure_cue_callback_scheme_registered(&data_dir)?;
   CUE_CALLBACK_SERVER_ONCE
     .get_or_try_init(|| async move {
-      ensure_cue_callback_scheme_registered(&data_dir)?;
       let _ = std::fs::create_dir_all(&data_dir);
       let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

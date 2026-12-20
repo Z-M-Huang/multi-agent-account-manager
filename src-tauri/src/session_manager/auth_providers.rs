@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use super::*;
 
 impl SessionManager {
@@ -357,80 +358,15 @@ impl SessionManager {
       .query_pairs()
       .find(|(key, _)| key == "nonce")
       .map(|(_, v)| v.into_owned());
-    let (pending, expected_nonce) = {
-      let mut state = self.cue_login_state.lock().unwrap();
-      let now = std::time::Instant::now();
-      state.nonces.retain(|_, p| p.expires_at > now);
-      if let Some(ref n) = nonce {
-        if let Some(p) = state.nonces.remove(n.as_str()) {
-          (Some(p), Some(n.clone()))
-        } else if state.nonces.len() == 1 {
-          let only_key = state.nonces.keys().next().cloned();
-          let p = only_key.and_then(|k| state.nonces.remove(&k));
-          (p, None)
-        } else {
-          (None, None)
-        }
-      } else if state.nonces.len() == 1 {
-        let only_key = state.nonces.keys().next().cloned();
-        let p = only_key.and_then(|k| state.nonces.remove(&k));
-        (p, None)
-      } else {
-        (None, None)
-      }
+    let pending = self.cue_login_state.lock().unwrap().take_matching(nonce.as_deref());
+    let Ok(pending) = pending else { return; };
+    let target_uuid = pending.uuid;
+    let res = match self.resolve_cue_callback_token(&target_uuid, callback_url, nonce.as_deref()).await {
+      Ok(token) => self.apply_cue_token_and_verify(app, &target_uuid, &token).await,
+      Err(err) => Err(err),
     };
-
-    let fallback_uuid = if pending.is_none() {
-      let locked = self.inner.lock().await;
-      if let Some(w) = locked.cue_browser_waiting_uuid.clone() {
-        Some(w)
-      } else {
-        let pending_cues: Vec<String> = locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
-          .map(|a| a.uuid.clone())
-          .collect();
-        if pending_cues.len() == 1 {
-          pending_cues.into_iter().next()
-        } else {
-          None
-        }
-      }
-    } else {
-      None
-    };
-
-    let (target_uuid, expired, waiter) = if let Some(p) = pending {
-      (
-        p.uuid,
-        p.expires_at <= std::time::Instant::now(),
-        Some(p.waiter),
-      )
-    } else if let Some(uuid) = fallback_uuid {
-      (uuid, false, None)
-    } else {
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some("收到 Cue 授权回调，但未匹配到待登录账号，请在对应 Cue 账号下重试或粘贴 Token".to_string());
-        Self::snapshot_from_locked(&locked)
-      };
-      self.emit_snapshot(app, &snap);
-      return;
-    };
-
-    let res = if expired {
-      Err("等待浏览器授权超过 10 分钟，请重新登录".to_string())
-    } else {
-      match self
-        .resolve_cue_callback_token(&target_uuid, callback_url, expected_nonce.as_deref())
-        .await
-      {
-        Ok(token) => self.apply_cue_token_and_verify(app, &target_uuid, &token).await,
-        Err(err) => Err(err),
-      }
-    };
+    crate::observability::log_event(if res.is_ok() { "INFO" } else { "ERROR" }, "identity",
+      &format!("op={} cue callback matched success={}", pending.operation, res.is_ok()));
     #[cfg(desktop)]
     platform::focus_main_window(app);
 
@@ -453,9 +389,7 @@ impl SessionManager {
       self.emit_snapshot(app, &snap);
     }
 
-    if let Some(w) = waiter {
-      let _ = w.send(res);
-    }
+    let _ = pending.waiter.send(res);
   }
 
   pub async fn cancel_cue_browser_waiting(
@@ -915,14 +849,19 @@ impl SessionManager {
 
     #[cfg(any(target_os = "macos", windows, target_os = "android"))]
     {
+      let operation = Uuid::new_v4();
+      crate::observability::log_event("INFO", "identity", &format!("op={operation} cue sign-in requested ttl=600s"));
       #[cfg(desktop)]
-      self.ensure_cue_listener(app).await?;
+      self.ensure_cue_listener(app).await.inspect_err(|_| {
+        crate::observability::log_event("WARN", "identity", &format!("op={operation} cue handler unavailable, use manual sign-in"));
+      })?;
       let (waiter, receiver) = tokio::sync::oneshot::channel();
       {
         let mut state = self.cue_login_state.lock().unwrap();
         let now = std::time::Instant::now();
         state.nonces.retain(|_, pending| pending.expires_at > now && pending.uuid != uuid);
         state.nonces.insert(nonce.clone(), PendingCueLogin {
+          operation,
           uuid: uuid.clone(),
           expires_at: now + BROWSER_LOGIN_TIMEOUT,
           waiter,
