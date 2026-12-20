@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 // Modified by Z-M-Huang for the independent Diehao fork.
+import { loadChatOrder, loadFilterIds, preferenceId, reorderChats, saveFilterIds } from "./chat_preferences";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
@@ -2632,7 +2633,6 @@ const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
 const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
 const DESKTOP_CHAT_SORT_MODE_KEY = "maam.desktop.chatSortMode";
-const DESKTOP_CHAT_ORDER_KEY = "maam.desktop.chatOrder";
 const CHAT_LAST_TOUCH_MS_KEY = "maam.chat.lastTouchMs";
 const DESKTOP_SIDEBAR_LAYOUT_KEY = "maam_desktop_sidebar_layout_v1";
 const DESKTOP_SPLIT_SOCIAL_KEY = "maam_desktop_split_social_v1";
@@ -3097,11 +3097,6 @@ function saveStringSetStorage(key: string, values: Set<string>): void {
 }
 
 const CHAT_PLATFORM_FILTER_KEY = "maam_chat_platform_filter_v1";
-const CHAT_FILTER_PREFS_STORAGE_KEY = "maam_chat_filter_prefs_v1";
-type ChatFilterPrefs = {
-  order: string[];
-  hidden: string[];
-};
 let chatPlatformFilter: string = (() => {
   try {
     return localStorage.getItem(CHAT_PLATFORM_FILTER_KEY) || "all";
@@ -3109,36 +3104,8 @@ let chatPlatformFilter: string = (() => {
     return "all";
   }
 })();
-let chatFilterPrefs: ChatFilterPrefs = (() => {
-  try {
-    const raw = localStorage.getItem(CHAT_FILTER_PREFS_STORAGE_KEY);
-    if (!raw) return { order: [], hidden: [] };
-    const parsed = JSON.parse(raw) as Partial<ChatFilterPrefs> | null;
-    return {
-      order: Array.isArray(parsed?.order)
-        ? parsed.order.filter((x): x is string => typeof x === "string" && x !== "all")
-        : [],
-      hidden: Array.isArray(parsed?.hidden)
-        ? parsed.hidden.filter((x): x is string => typeof x === "string" && x !== "all")
-        : [],
-    };
-  } catch {
-    return { order: [], hidden: [] };
-  }
-})();
+let chatFilterPrefs = loadFilterIds();
 let lastChatFilterBarScrollLeft = 0;
-
-function saveChatFilterPrefs(next: ChatFilterPrefs): void {
-  chatFilterPrefs = {
-    order: next.order.filter((x) => x !== "all"),
-    hidden: next.hidden.filter((x) => x !== "all"),
-  };
-  try {
-    localStorage.setItem(CHAT_FILTER_PREFS_STORAGE_KEY, JSON.stringify(chatFilterPrefs));
-  } catch {
-    // ignore storage errors
-  }
-}
 
 function setChatPlatformFilter(next: string): void {
   chatPlatformFilter = next;
@@ -3402,21 +3369,6 @@ function latestMessageTimestamp(messages?: Array<{ createdAtMs?: number }>): num
   }
   return maxTs;
 }
-function loadDesktopChatOrder(): string[] {
-  try {
-    const raw = localStorage.getItem(DESKTOP_CHAT_ORDER_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-function saveDesktopChatOrder(order: string[]): void {
-  try {
-    localStorage.setItem(DESKTOP_CHAT_ORDER_KEY, JSON.stringify(order));
-  } catch {}
-}
-
 function collectAllChatEntryIds(state: ManagerSnapshot | null | undefined): string[] {
   if (!state) return [];
   const ids: string[] = [];
@@ -3430,7 +3382,13 @@ function sortChatEntries<
   T extends { id: string; pinned: boolean; orderRank: number; timeMs: number; activityMs: number }
 >(entries: T[]): void {
   const orderIndexMap = new Map<string, number>();
-  desktopChatOrder.forEach((entryId, idx) => orderIndexMap.set(entryId, idx));
+  if (desktopChatOrder.length) {
+    const ranks = new Map(desktopChatOrder.map((id, index) => [id, index]));
+    for (const entry of entries) {
+      const rank = ranks.get(preferenceId(entry.id));
+      if (rank !== undefined) orderIndexMap.set(entry.id, rank);
+    }
+  }
   const compareManual = (a: T, b: T): number => {
     const ai = orderIndexMap.get(a.id);
     const bi = orderIndexMap.get(b.id);
@@ -3459,25 +3417,14 @@ function sortChatEntries<
 
 function applyChatOrderReorder(visibleIds: string[], reorderedVisible: string[]): void {
   if (visibleIds.length === 0 || visibleIds.length !== reorderedVisible.length) return;
-  const visibleSet = new Set(reorderedVisible);
-  const baseOrder = [...desktopChatOrder];
   const fullPool = snapshot ? collectAllChatEntryIds(snapshot) : visibleIds;
-  for (const id of fullPool) {
-    if (!baseOrder.includes(id)) baseOrder.push(id);
-  }
-  for (const id of visibleIds) {
-    if (!baseOrder.includes(id)) baseOrder.push(id);
-  }
-  let visCursor = 0;
-  const merged = baseOrder.map((id) => (visibleSet.has(id) ? reorderedVisible[visCursor++] : id));
-  desktopChatOrder = merged;
-  saveDesktopChatOrder(merged);
+  desktopChatOrder = reorderChats(desktopChatOrder, fullPool, visibleIds, reorderedVisible);
 }
 
 const desktopCollapsedGroups = new Set<string>(loadStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY));
 const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
 let desktopChatSortMode: DesktopChatSortMode = loadDesktopChatSortMode();
-let desktopChatOrder: string[] = loadDesktopChatOrder();
+let desktopChatOrder: string[] = loadChatOrder();
 let draggingChatEntryId: string | null = null;
 let draggingChatEntryPinned = false;
 let desktopRailAiPage = 0;
@@ -5422,9 +5369,10 @@ function buildAllChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill
   chatFilterPrefs.order.forEach((id, idx) => {
     if (!rankMap.has(id)) rankMap.set(id, idx);
   });
+  const ranks = new Map(rest.map((p) => [p.id, rankMap.get(preferenceId(p.id))]));
   const sorted = [...rest].sort((a, b) => {
-    const ra = rankMap.get(a.id);
-    const rb = rankMap.get(b.id);
+    const ra = ranks.get(a.id);
+    const rb = ranks.get(b.id);
     if (ra !== undefined && rb !== undefined) return ra - rb;
     if (ra !== undefined) return -1;
     if (rb !== undefined) return 1;
@@ -5436,7 +5384,7 @@ function buildAllChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill
 function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
   const hiddenSet = new Set(chatFilterPrefs.hidden);
   return buildAllChatPlatformFilterPills(state).filter(
-    (p) => p.id === "all" || !hiddenSet.has(p.id)
+    (p) => p.id === "all" || !hiddenSet.has(preferenceId(p.id))
   );
 }
 
@@ -18951,7 +18899,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const orderDraft = buildAllChatPlatformFilterPills(state)
       .filter((p) => p.id !== "all")
       .map((p) => p.id);
-    const hiddenDraft = chatFilterPrefs.hidden.filter((id) => orderDraft.includes(id));
+    const hiddenDraft = orderDraft.filter((id) => chatFilterPrefs.hidden.includes(preferenceId(id)));
     void setModal({
       kind: "chat-filter-config",
       orderDraft,
@@ -18999,11 +18947,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#chat-filter-save-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "chat-filter-config") return;
-    saveChatFilterPrefs({
+    chatFilterPrefs = saveFilterIds({
       order: modal.orderDraft,
       hidden: modal.hiddenDraft,
     });
-    if (chatPlatformFilter !== "all" && chatFilterPrefs.hidden.includes(chatPlatformFilter)) {
+    if (chatPlatformFilter !== "all" && chatFilterPrefs.hidden.includes(preferenceId(chatPlatformFilter))) {
       setChatPlatformFilter("all");
     }
     await setModal({ kind: "none" });

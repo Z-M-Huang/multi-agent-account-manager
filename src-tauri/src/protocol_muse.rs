@@ -4531,7 +4531,7 @@ fn extract_muse_media_from_entries(entries: &[&Value]) -> Vec<MuseMediaCandidate
     }
     let payload = entry.get("payload").unwrap_or(entry);
     for container in [*entry, payload] {
-      for dt_key in ["display_text", "content"] {
+      for dt_key in ["display_text", "content", "text"] {
         if let Some(dt) = container.get(dt_key).and_then(|v| v.as_str()) {
           for cand in collect_markdown_relative_daemon_images(dt) {
             push_or_update_muse_candidate(&mut out, &mut seen, cand);
@@ -4877,7 +4877,9 @@ fn apply_muse_widget_replacements(
     let after_prefix = &rest[start + "[[hatch_widget:".len()..];
     if let Some(end) = after_prefix.find("]]") {
       let wid = after_prefix[..end].trim();
-      if let Some(rep) = widgets.get(wid) {
+      // Empty and fallback presentations can still upgrade to options.
+      // Keep their insertion points until the final rendering pass.
+      if let Some(rep) = widgets.get(wid).filter(|rep| strip_unresolved || muse_widget_is_interactive(rep)) {
         out.push_str(&format_muse_widget_replacement(rep));
       } else if !strip_unresolved {
         out.push_str(&rest[start..start + "[[hatch_widget:".len() + end + 2]);
@@ -10687,6 +10689,28 @@ mod tests {
   }
 
   #[test]
+  fn partial_widget_presentations_keep_their_slot_until_options_or_finalization() {
+    let mut state = waiting_stream();
+    let original = "Choose [[hatch_widget:w1]] now";
+    state.reply_text = original.into();
+    for (payload, final_text) in [
+      (serde_json::json!({"widget_id":"w1","kind":"options"}), "Choose  now"),
+      (serde_json::json!({"widget_id":"w1","display_text":"a duration"}), "Choose a duration now"),
+    ] {
+      assert!(collect_muse_widgets_from_value(&payload, &mut state.widgets));
+      refresh_muse_reply_widgets(&mut state, &None);
+      assert_eq!(state.reply_text, original);
+      assert_eq!(apply_muse_widget_replacements(&state.reply_text, &state.widgets, true), final_text);
+    }
+    assert!(collect_muse_widgets_from_value(&serde_json::json!({
+      "event":"delta.presentation",
+      "payload":{"widget_id":"w1","kind":"options","data":{"options":["Short","Long"]}}
+    }), &mut state.widgets));
+    refresh_muse_reply_widgets(&mut state, &None);
+    assert_eq!(state.reply_text, "Choose \n[[muse_options]]\n- Short\n- Long\n[[/muse_options]]\n now");
+  }
+
+  #[test]
   fn interactive_widgets_and_followups_preserve_media_turn_boundaries() {
     let mut state = waiting_stream();
     state.session_id = Some("chat".into());
@@ -11070,17 +11094,20 @@ mod tests {
 
   #[test]
   fn followup_retries_unavailable_files_even_when_history_is_unchanged() {
-    let files = vec![MuseMediaCandidate {
-      dedup_key: "daemon:workspace/late.mp4".into(),
-      source: MuseMediaSource::DaemonPath("workspace/late.mp4".into()),
-      kind: "video".into(),
-      name: None,
-      mime_type: None,
-      fallback_http_url: None,
-    }];
+    let history = serde_json::json!([
+      {"seq":1,"role":"user","node_id":"target"},
+      {"seq":2,"role":"assistant","text":"[video](sandbox://workspace/late.mp4)"}
+    ]);
+    let (seq, entries) = muse_followup_turn(&history, "target").unwrap();
+    let files = extract_muse_media_from_entries(&entries);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].dedup_key, "daemon:workspace/late.mp4");
     let mut attempted = HashSet::new();
     assert!(followup_media_due(&files, &attempted, false));
     attempted.insert(files[0].dedup_key.clone());
+    let (next_seq, entries) = muse_followup_turn(&history, "target").unwrap();
+    assert_eq!(next_seq, seq);
+    let files = extract_muse_media_from_entries(&entries);
     assert!(followup_media_due(&files, &attempted, true));
     assert!(!followup_media_due(&files, &attempted, false));
     assert!(!followup_media_due(&[], &attempted, true));

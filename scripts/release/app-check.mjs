@@ -1,3 +1,5 @@
+import {createHash} from "node:crypto"
+import {loadChatOrder,loadFilterIds,preferenceId,reorderChats,saveFilterIds} from "../../src/chat_preferences.ts"
 import assert from 'node:assert/strict'
 import {existsSync,readFileSync,readdirSync} from 'node:fs'
 import {test} from 'node:test'
@@ -133,4 +135,51 @@ test('logout clears prizes immediately and late refresh and claim results cannot
   assert.equal(await claim,null)
   assert.equal(welfareState.myWins.length,0)
   assert.equal(welfareState.lottery,null)
+})
+
+test('chat preference migration preserves hidden providers and filtered order without raw IDs',t=>{
+  const filters='maam_chat_filter_prefs_v1'
+  const order='maam.desktop.chatOrder'
+  const ids=['group:private-group','ext:hidden-agent','acc:provider:private-user']
+  const prefs={order:['custom-私人','group'],hidden:['custom-私人']}
+  const storage=new Map([[filters,JSON.stringify(prefs)],[order,JSON.stringify(ids)]])
+  const original=Object.getOwnPropertyDescriptor(globalThis,'localStorage')
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+    getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)
+  }})
+  t.after(()=>{
+    if(original) Object.defineProperty(globalThis,'localStorage',original)
+    else delete globalThis.localStorage
+  })
+  const digest=id=>createHash('sha256').update(id).digest('hex')
+  const chatFilterPrefs=loadFilterIds()
+  assert.deepEqual(chatFilterPrefs,{order:prefs.order.map(digest),hidden:prefs.hidden.map(digest)})
+  assert.deepEqual(loadChatOrder(),ids.map(digest))
+  const migrated=new Map(storage)
+  assert.deepEqual(loadFilterIds(),chatFilterPrefs)
+  assert.deepEqual(loadChatOrder(),ids.map(digest))
+  assert.deepEqual(storage,migrated)
+  const pills=handlers(['buildAllChatPlatformFilterPills','buildChatPlatformFilterPills'],{
+    chatFilterPrefs,preferenceId,
+    buildDefaultChatPlatformFilterPills:()=>['all','group','custom-私人'].map(id=>({id}))
+  })
+  assert.deepEqual(Array.from(pills.buildAllChatPlatformFilterPills({}),p=>p.id),['all',...prefs.order])
+  assert.deepEqual(Array.from(pills.buildChatPlatformFilterPills({}),p=>p.id),['all','group'])
+  saveFilterIds({order:['all','group','custom-私人'],hidden:['group']})
+  assert.deepEqual(loadFilterIds(),{order:['group','custom-私人'].map(digest),hidden:[digest('group')]})
+  reorderChats(loadChatOrder(),ids,[ids[0],ids[2]],[ids[2],ids[0]])
+  assert.deepEqual(loadChatOrder(),[...ids].reverse().map(digest))
+  const entries=ids.map(id=>({id,pinned:false,orderRank:0}))
+  handlers(['sortChatEntries'],{desktopChatOrder:loadChatOrder(),desktopChatSortMode:'manual',preferenceId})
+    .sortChatEntries(entries)
+  assert.deepEqual(entries.map(e=>e.id),[...ids].reverse())
+  for(const value of [...migrated.values(),...storage.values()]) {
+    for(const id of [...ids,...prefs.order]) assert(!value.includes(id))
+  }
+  storage.set(filters,'{')
+  assert.deepEqual(loadFilterIds(),{order:[],hidden:[]})
+  globalThis.localStorage.setItem=()=>{throw Error('quota')}
+  storage.set(order,JSON.stringify(ids))
+  assert.deepEqual(loadChatOrder(),ids.map(digest))
+  assert.equal(storage.get(order),JSON.stringify(ids))
 })
