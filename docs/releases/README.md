@@ -36,3 +36,11 @@ gh run view RUN_ID --repo Z-M-Huang/multi-agent-account-manager --log | rg -F 'r
 rg -F '[updater]' diehao-diag-*.txt | rg -F 'op=ID'
 rg -F '[identity]' diehao-diag-*.txt | rg -F 'op=ID'
 ```
+
+## Update signatures
+
+Before activation, provision two different Ed25519 key pairs offline. Commit only their public JWK `x` values (32 bytes, unpadded base64url) in `scripts/release/update-keys.json` under `candidate` and `stable`. Review the change and renew clearance. Empty pins allow verification builds but prevent publication and update offers.
+
+Keep each PKCS#8 PEM private key in its own protected GitHub environment restricted to main. Put `CANDIDATE_ED25519_PRIVATE_KEY` in `fork-candidate-signing` and `STABLE_ED25519_PRIVATE_KEY` in `fork-stable-signing`. Require maintainer approval for stable signing. Never expose these keys to PRs. Android signing remains separate.
+
+The candidate signs the exact bytes of `receipt.json`. Promotion verifies that signature and the files, then signs `latest.json` including the receipt SHA-256. Both detached `.sig` files use standard base64. The app verifies both roles before offering and installing. On mismatch stop publication, check the pinned keys and original assets, and keep existing releases intact. For a lost or compromised key, disable publishing, revoke access and distribute a separately verified build with reviewed replacement pins. Reconcile history before reactivation.

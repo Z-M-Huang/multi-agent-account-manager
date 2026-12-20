@@ -36,3 +36,11 @@ gh run view RUN_ID --repo Z-M-Huang/multi-agent-account-manager --log | rg -F 'r
 rg -F '[updater]' diehao-diag-*.txt | rg -F 'op=ID'
 rg -F '[identity]' diehao-diag-*.txt | rg -F 'op=ID'
 ```
+
+## 更新签名
+
+启用前离线生成两对不同的 Ed25519 密钥。仅将公钥的 JWK `x` 值（32 字节，无填充 base64url）分别写入 `scripts/release/update-keys.json` 的 `candidate` 和 `stable`。审核变更并重新完成分发审核。公钥为空时仍可验证构建，但禁止发布和提示更新。
+
+每个 PKCS#8 PEM 私钥分别存入仅允许 main 的受保护 GitHub 环境。在 `fork-candidate-signing` 中设置 `CANDIDATE_ED25519_PRIVATE_KEY`，在 `fork-stable-signing` 中设置 `STABLE_ED25519_PRIVATE_KEY`。稳定版签名须经维护者批准。禁止向 PR 提供私钥。Android 签名保持独立。
+
+候选版对 `receipt.json` 原始字节签名。升级为稳定版时先验证签名和文件，再对包含收据 SHA-256 的 `latest.json` 签名。两个独立的 `.sig` 文件均使用标准 base64。应用在提示更新和安装前验证两种签名。若不匹配，停止发布并核对公钥与原始文件，保留既有发布。若密钥丢失或泄露，禁用发布、撤销访问权限，并通过独立验证的渠道分发内置已审核新公钥的版本。核对历史记录后再启用。

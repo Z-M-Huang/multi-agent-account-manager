@@ -1,3 +1,5 @@
+import {generateKeyPairSync} from 'node:crypto'
+import {publicKeys,authenticate} from './signatures.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {mkdtempSync,readFileSync,writeFileSync,rmSync,readdirSync,mkdirSync,copyFileSync,existsSync} from 'node:fs'
@@ -57,6 +59,11 @@ test('workflow parser, pinned actions, trust and permissions',async()=>{
     assert.equal(files[name].split('run: bash scripts/release/select-source.sh').length-1,refs.length)
   }
   const rc=files['release-rc.yml']
+  for(const [role,body] of [['candidate',rc],['stable',files['release.yml']]]) {
+    assert(body.includes('environment: fork-'+role+'-signing'))
+    assert(body.includes('UPDATE_SIGNING_KEY: ${{ secrets.'+role.toUpperCase()+'_ED25519_PRIVATE_KEY }}'))
+    assert.equal(body.split('ED25519_PRIVATE_KEY').length,2)
+  }
   assert.equal(rc.split('source: ${{ needs.admit.outputs.source }}').length-1,2)
   assert.doesNotMatch(rc.split('  dispatch:')[1].split('  admit:')[0],/checkout|secrets\.|cache:/)
   for(const name of ['release.yml','start-prerelease.yml','release-rc.yml']) {
@@ -211,7 +218,17 @@ test('real admission, release and promotion over loopback with disposable histor
   const inspect=()=>JSON.parse(execFileSync(process.execPath,[tool('prepare'),'inventory'],{cwd}))
   const paths=['src-tauri/plugins/account-session/android/build.gradle.kts','src-tauri/mobile-sing-box/build.sh',
     'src-tauri/mobile-sing-box/fixture.go','browser-extension/fixture.js']
-  let head=commit(anchor,Object.fromEntries(paths.map(p=>[p,'// Modified by Z-M-Huang'])),true)
+  const pins={},secrets={}
+  for(const role of ['candidate','stable']) {
+    const pair=generateKeyPairSync('ed25519')
+    pins[role]=pair.publicKey.export({format:'jwk'}).x
+    secrets[role]=pair.privateKey.export({format:'pem',type:'pkcs8'})
+  }
+  const keys=publicKeys(JSON.stringify(pins))
+  assert.throws(()=>publicKeys('{"candidate":"","stable":""}'))
+  assert.throws(()=>publicKeys(JSON.stringify({...pins,stable:pins.candidate})))
+  let head=commit(anchor,{'scripts/release/update-keys.json':JSON.stringify(pins),
+    ...Object.fromEntries(paths.map(p=>[p,'// Modified by Z-M-Huang']))},true)
   let inv=inspect()
   for(const path of paths) {
     const previous=JSON.stringify(approval(inv))
@@ -290,10 +307,12 @@ test('real admission, release and promotion over loopback with disposable histor
     const env={PATH:process.env.PATH,GH_TOKEN:marker,MODE:mode,GITHUB_RUN_ID:'42',GITHUB_RUN_ATTEMPT:'1',
       GITHUB_OUTPUT:dir+'/output',GITHUB_ACTOR:'owner',GITHUB_TRIGGERING_ACTOR:'owner',GITHUB_REPOSITORY:repo,
       GITHUB_REF:'refs/heads/main',GITHUB_SHA:source,ENABLED:'true',ANDROID_CERT_SHA256:cert,CLEARANCE:digest(raw),
+      UPDATE_SIGNING_KEY:mode==='stable'?secrets.stable:mode==='publish'?secrets.candidate:'',
       ...(mode==='stable'?{RC:tag}:{MERGE:source,PR:'7',TAG:tag,DIEHAO_BUILD:'10006'}),...extra}
     const result=await promisify(execFile)(process.execPath,['--import',transport,tool('github')],{env,cwd,timeout:30000}).catch(e=>e)
     const logs=result.stdout+result.stderr
     assert(!logs.includes(marker))
+    for(const pem of Object.values(secrets)) assert(!logs.includes(pem.split('\n')[1]))
     assert.equal(result instanceof Error,reject,logs)
     if(reject || mode==='admit') assert.equal(writes.length,before)
     for(const part of ['release INFO','workflow='+source,'run=42 attempt=1','phase='+mode,'ms=']) assert(logs.includes(part),part)
@@ -313,11 +332,13 @@ test('real admission, release and promotion over loopback with disposable histor
   mkdirSync(out)
   for(const name of [...Object.values(packages).map(([n])=>n),'notices.zip','corresponding-source.zip'])
     writeFileSync(out+'/'+name,Buffer.from(name))
+  for(const key of ['',marker,secrets.stable]) await call('publish',{UPDATE_SIGNING_KEY:key},true)
   const published=await call('publish')
   assert.match(published,/planned .*SHA256SUMS/)
   assert.match(published,/observed .*SHA256SUMS/)
   const candidate=releases[0]
   const content=(r,name)=>blobs.get(r.assets.find(a=>a.name===name).id)
+  authenticate(keys.candidate,content(candidate,'receipt.json'),content(candidate,'receipt.json.sig'),'candidate','receipt.json')
   const sums=content(candidate,'SHA256SUMS').toString().trim().split('\n')
   assert.equal(sums.length,9)
   for(const line of sums) {
@@ -329,6 +350,19 @@ test('real admission, release and promotion over loopback with disposable histor
   await call('stable',{RC:'fork-v0.10.0-rc.4'},true)
   rmSync(out,{recursive:true})
   mkdirSync(out)
+  for(const key of ['',marker,secrets.candidate]) await call('stable',{UPDATE_SIGNING_KEY:key},true)
+  const sig=candidate.assets.splice(candidate.assets.findIndex(a=>a.name==='receipt.json.sig'),1)[0]
+  assert.match(await call('stable',{},true),/Expected one candidate receipt.json.sig/)
+  candidate.assets.push(sig)
+  const receipt=candidate.assets.find(a=>a.name==='receipt.json')
+  const originalReceipt=blobs.get(receipt.id)
+  const changed=Buffer.concat([originalReceipt,Buffer.from(' ')])
+  for(const bytes of [changed,originalReceipt]) {
+    blobs.set(receipt.id,bytes)
+    receipt.size=bytes.length
+    receipt.digest='sha256:'+digest(bytes)
+    if(bytes===changed) assert.match(await call('stable',{},true),/Invalid candidate signature for receipt.json/)
+  }
   const apk=candidate.assets.find(a=>a.name.endsWith('.apk'))
   const original=blobs.get(apk.id)
   blobs.set(apk.id,Buffer.from('damaged'))
@@ -337,5 +371,11 @@ test('real admission, release and promotion over loopback with disposable histor
   const stable=await call('stable')
   assert(stable.includes('candidate='+tag+' pr=7 merge='+source+' build=10006 producer_run=42'))
   for(const a of candidate.assets) assert.deepEqual(content(releases[1],a.name),content(candidate,a.name))
-  assert.equal(JSON.parse(content(releases[1],'latest.json')).candidate,tag)
+  const latest=content(releases[1],'latest.json')
+  authenticate(keys.stable,latest,content(releases[1],'latest.json.sig'),'stable','latest.json')
+  assert.equal(JSON.parse(latest).candidate,tag)
+  assert.equal(JSON.parse(latest).receipt_sha256,digest(originalReceipt))
+  const before=writes.length
+  await call('stable')
+  assert.equal(writes.length,before)
 })

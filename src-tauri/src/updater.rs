@@ -144,6 +144,7 @@ struct Download {
 
 #[derive(Debug, Deserialize)]
 struct LatestManifest {
+  receipt_sha256: String,
   version: String,
   build: u64,
   tag: String,
@@ -204,7 +205,7 @@ fn parse_metadata<T: serde::de::DeserializeOwned>(name: &str, raw: &str) -> Resu
       // Restrict diagnostic keys to the public schema, never echo values from serde.
       let line = raw.lines().nth(err.line().saturating_sub(1)).unwrap_or("");
       let prefix = line.get(..err.column()).unwrap_or("");
-      ["version", "build", "tag", "source", "candidate", "notes", "pub_date", "release_page_url",
+      ["receipt_sha256", "version", "build", "tag", "source", "candidate", "notes", "pub_date", "release_page_url",
        "platforms", "repository", "verified", "certificate", "files", "platform", "filename", "size",
        "sha256", "id", "signing", "url", "tag_name", "html_url", "draft", "prerelease", "immutable",
        "assets", "name", "browser_download_url", "digest"].into_iter()
@@ -222,10 +223,10 @@ impl GithubRelease {
     if self.draft || self.prerelease || !self.immutable || self.html_url != format!("{RELEASES_PAGE_URL}/tag/{}", self.tag_name) {
       return Err("Stable release must be immutable, published and owned by this fork".into());
     }
-    if self.assets.len() != TARGETS.len() + 6 {
+    if self.assets.len() != TARGETS.len() + 8 {
       return Err(format!("Invalid stable asset count {}", self.assets.len()));
     }
-    for name in ["latest.json", "receipt.json", "SHA256SUMS", "source.tar.gz", "notices.zip", "corresponding-source.zip"] {
+    for name in ["latest.json", "receipt.json", "latest.json.sig", "receipt.json.sig", "SHA256SUMS", "source.tar.gz", "notices.zip", "corresponding-source.zip"] {
       self.asset(name)?;
     }
     for (_, name, _, _) in TARGETS {
@@ -245,13 +246,13 @@ impl GithubRelease {
     Ok(f)
   }
 
-  fn metadata<T: serde::de::DeserializeOwned>(&self, name: &str, text: &str) -> Result<T, String> {
+  fn check_bytes(&self, name: &str, text: &str) -> Result<(), String> {
     let f = self.asset(name)?;
     let actual = sha256(text.as_bytes());
     if text.len() as u64 != f.size || format!("sha256:{actual}") != f.digest {
       return Err(format!("{name} expected {} bytes {} observed {} bytes {actual}", f.size, f.digest, text.len()));
     }
-    parse_metadata(name, text)
+    Ok(())
   }
 }
 
@@ -259,13 +260,55 @@ fn log_update(level: &str, op: &uuid::Uuid, message: &str) {
   crate::observability::log_event(level, "updater", &format!("op={op} {message}"));
 }
 
+const UPDATE_KEYS: &str = include_str!("../../scripts/release/update-keys.json");
+
+#[derive(Deserialize)]
+struct UpdateKeys {
+  candidate: String,
+  stable: String,
+}
+
+struct SignedMetadata {
+  manifest: String,
+  receipt: String,
+  stable_signature: String,
+  candidate_signature: String,
+}
+
+fn verify_metadata(release: &GithubRelease, docs: &SignedMetadata, pins: &str, op: &uuid::Uuid) -> Result<(), String> {
+  use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
+  use ed25519_dalek::{Signature, VerifyingKey};
+  let keys: UpdateKeys = serde_json::from_str(pins).map_err(|_| "Invalid embedded update keys. Install a reviewed build.")?;
+  if keys.stable == keys.candidate {
+    return Err("Separate candidate and stable keys required. Install a configured build.".into());
+  }
+  for (role, pin, name, text, signature) in [
+    ("stable", keys.stable, "latest.json", &docs.manifest, &docs.stable_signature),
+    ("candidate", keys.candidate, "receipt.json", &docs.receipt, &docs.candidate_signature),
+  ] {
+    release.check_bytes(name,text)?;
+    release.check_bytes(&format!("{name}.sig"),signature)?;
+    let fail = || format!("stage=authenticate role={role} asset={name} invalid signature or key. Check pinned keys and signed release metadata.");
+    let raw: [u8;32] = URL_SAFE_NO_PAD.decode(pin).map_err(|_| fail())?.try_into().map_err(|_| fail())?;
+    let key = VerifyingKey::from_bytes(&raw).map_err(|_| fail())?;
+    let sig = Signature::from_slice(&STANDARD.decode(signature).map_err(|_| fail())?).map_err(|_| fail())?;
+    key.verify_strict(text.as_bytes(),&sig).map_err(|_| fail())?;
+    log_update("INFO",op,&format!("stage=authenticate role={role} asset={name} signature verified"));
+  }
+  Ok(())
+}
+
 fn evaluate(
-  release: &GithubRelease, manifest: &str, receipt: &str, platform: &str,
+  release: &GithubRelease, docs: &SignedMetadata, pins: &str, platform: &str,
   current: &str, build: u64, op: &uuid::Uuid,
 ) -> Result<UpdateCheckResult, String> {
   let version = release.validate()?;
-  let m: LatestManifest = release.metadata("latest.json", manifest)?;
-  let r: Receipt = release.metadata("receipt.json", receipt)?;
+  verify_metadata(release,docs,pins,op)?;
+  let m: LatestManifest = parse_metadata("latest.json", &docs.manifest)?;
+  if m.receipt_sha256 != sha256(docs.receipt.as_bytes()) {
+    return Err("Stable receipt digest mismatch. Check the promoted candidate.".into());
+  }
+  let r: Receipt = parse_metadata("receipt.json", &docs.receipt)?;
   let prefix = format!("{}-rc.", release.tag_name);
   let valid_rc = r.tag.strip_prefix(&prefix).is_some_and(|n| n.parse::<u64>().is_ok_and(|v| v.to_string() == n));
   if r.repository != REPOSITORY || !valid_rc || !r.verified || !hex_id(&r.certificate, 64)
@@ -426,16 +469,22 @@ async fn resolve_stable(app: &AppHandle, op: &uuid::Uuid) -> Result<UpdateCheckR
     });
   };
   release.validate()?;
-  let mut documents = Vec::new();
-  for name in ["latest.json","receipt.json"] {
-    let asset = release.asset(name)?;
+  let api = &release;
+  let fetch = |name: &'static str| async move {
+    let asset = api.asset(name)?;
     let (status,raw) = update_metadata(app,&asset.browser_download_url,op).await?;
     if status != 200 {
       return Err(format!("{name} HTTP {status}. Check release assets."));
     }
-    documents.push(raw);
-  }
-  evaluate(&release,&documents[0],&documents[1],platform,&current,build,op)
+    Ok::<String,String>(raw)
+  };
+  let docs = SignedMetadata {
+    manifest: fetch("latest.json").await?,
+    receipt: fetch("receipt.json").await?,
+    stable_signature: fetch("latest.json.sig").await?,
+    candidate_signature: fetch("receipt.json.sig").await?,
+  };
+  evaluate(&release,&docs,UPDATE_KEYS,platform,&current,build,op)
 }
 
 fn record_outcome<T>(op: &uuid::Uuid, stage: &str, start: std::time::Instant, result: &Result<T,String>) {
@@ -1568,7 +1617,7 @@ mod tests {
 
   use serde_json::{json, Value};
 
-  fn fixture(change: impl FnOnce(&mut Value, &mut Value)) -> (GithubRelease, String, String) {
+  fn fixture(change: impl FnOnce(&mut Value, &mut Value)) -> (GithubRelease, SignedMetadata, String) {
     let tag = "fork-v0.10.0";
     let page = format!("{RELEASES_PAGE_URL}/tag/{tag}");
     let mut release = GithubRelease {
@@ -1601,16 +1650,39 @@ mod tests {
     let mut r = json!({"repository":REPOSITORY,"tag":m["candidate"],"version":m["version"],"build":10002,
       "source":m["source"],"verified":true,"certificate":"c".repeat(64),"files":files});
     change(&mut m,&mut r);
-    let (manifest, receipt) = (m.to_string(),r.to_string());
+    let receipt = r.to_string();
+    if m.get("receipt_sha256").is_none() {
+      m["receipt_sha256"] = json!(sha256(receipt.as_bytes()));
+    }
+    let manifest = m.to_string();
+    let signed = std::process::Command::new("node")
+      .current_dir(env!("CARGO_MANIFEST_DIR"))
+      .args(["--input-type=module","-e",r#"
+        import {generateKeyPairSync} from 'node:crypto'
+        import {signer} from '../scripts/release/signatures.mjs'
+        const pins={}, signatures={}
+        for(const [role,bytes] of [['stable',process.argv[1]],['candidate',process.argv[2]]]) {
+          const {privateKey,publicKey}=generateKeyPairSync('ed25519')
+          pins[role]=publicKey.export({format:'jwk'}).x
+          signatures[role]=signer(publicKey,privateKey.export({format:'pem',type:'pkcs8'}),role)(bytes)
+        }
+        console.log(JSON.stringify({pins,signatures}))
+      "#,&manifest,&receipt]).output().unwrap();
+    assert!(signed.status.success(),"Node fixture signing failed");
+    let data: Value = serde_json::from_slice(&signed.stdout).unwrap();
+    let stable_signature = data["signatures"]["stable"].as_str().unwrap().to_owned();
+    let candidate_signature = data["signatures"]["candidate"].as_str().unwrap().to_owned();
+    add("latest.json.sig",&stable_signature);
+    add("receipt.json.sig",&candidate_signature);
     add("latest.json",&manifest);
     add("receipt.json",&receipt);
-    (release,manifest,receipt)
+    (release,SignedMetadata { manifest,receipt,stable_signature,candidate_signature },data["pins"].to_string())
   }
 
   #[test]
   fn stable_only_and_fresh_selection() {
     let op = uuid::Uuid::new_v4();
-    let check = |(api,m,r): &(GithubRelease,String,String)| evaluate(api,m,r,"android","0.10.0",10001,&op);
+    let check = |(api,m,r): &(GithubRelease,SignedMetadata,String)| evaluate(api,m,r,"android","0.10.0",10001,&op);
     let mut valid = fixture(|_,_| {});
     let latest = check(&valid).unwrap();
     assert!(latest.has_update);
@@ -1630,8 +1702,38 @@ mod tests {
     valid.0.assets[0].digest.clear();
     assert!(check(&valid).is_err());
     let mut altered = fixture(|_,_| {});
-    altered.1.push(' ');
+    altered.1.manifest.push(' ');
     assert!(check(&altered).unwrap_err().contains("expected"));
+  }
+
+  #[test]
+  fn authenticated_metadata_required() {
+    let op = uuid::Uuid::new_v4();
+    let (mut api,mut docs,pins) = fixture(|_,_| {});
+    let check = |api: &GithubRelease,docs: &SignedMetadata,pins: &str| evaluate(api,docs,pins,"windows","0.10.0",10001,&op);
+    assert!(check(&api,&docs,r#"{"candidate":"","stable":""}"#).is_err());
+    let keys: UpdateKeys = serde_json::from_str(&pins).unwrap();
+    let swapped = json!({"candidate":keys.stable,"stable":keys.candidate}).to_string();
+    assert!(check(&api,&docs,&swapped).unwrap_err().contains("role=stable"));
+    for (name,role) in [("receipt.json","candidate"),("latest.json","stable")] {
+      let text = if role=="stable" { &mut docs.manifest } else { &mut docs.receipt };
+      let original = text.clone();
+      text.push(' ');
+      let asset = api.assets.iter_mut().find(|a| a.name==name).unwrap();
+      asset.size = text.len() as u64;
+      asset.digest = format!("sha256:{}",sha256(text.as_bytes()));
+      assert!(check(&api,&docs,&pins).unwrap_err().contains(&format!("role={role}")));
+      if role=="candidate" {
+        docs.receipt = original;
+        let asset = api.assets.iter_mut().find(|a| a.name==name).unwrap();
+        asset.size = docs.receipt.len() as u64;
+        asset.digest = format!("sha256:{}",sha256(docs.receipt.as_bytes()));
+      }
+    }
+    api.assets.retain(|a| a.name!="latest.json.sig");
+    assert!(api.validate().is_err());
+    let (api,docs,pins) = fixture(|m,_| m["receipt_sha256"]=json!("0".repeat(64)));
+    assert!(check(&api,&docs,&pins).unwrap_err().contains("receipt digest mismatch"));
   }
 
   #[test]

@@ -163,6 +163,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   publish:
+    environment: fork-candidate-signing
     needs: [sign, native, admit]
     if: needs.admit.outputs.production == 'true'
     runs-on: ubuntu-24.04
@@ -201,3 +202,4 @@ jobs:
           TAG: ${{ needs.admit.outputs.tag }}
           DIEHAO_BUILD: ${{ needs.admit.outputs.build }}
           MODE: publish
+          UPDATE_SIGNING_KEY: ${{ secrets.CANDIDATE_ED25519_PRIVATE_KEY }}

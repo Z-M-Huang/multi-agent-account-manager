@@ -18,6 +18,7 @@ env:
   ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
 jobs:
   stable:
+    environment: fork-stable-signing
     if: github.repository == 'Z-M-Huang/multi-agent-account-manager' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -43,4 +44,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: stable
+          UPDATE_SIGNING_KEY: ${{ secrets.STABLE_ED25519_PRIVATE_KEY }}
           RC: ${{ inputs.source_rc }}

@@ -1,3 +1,4 @@
+import {publicKeys,signer,authenticate} from './signatures.mjs'
 import assert from 'node:assert/strict'
 import {setTimeout as delay} from 'node:timers/promises'
 import {appendFileSync,readFileSync,writeFileSync} from 'node:fs'
@@ -65,6 +66,23 @@ function checkReceipt(r,chain) {
     assert(file?.platform===platform && file.id===id && file.signing===status && file.size>0 && hash.test(file.sha256),'receipt '+name)
   }
 }
+const pinPath='scripts/release/update-keys.json'
+function keysFor(source) {
+  const pins=git('show',workflow+':'+pinPath)
+  assert(pins===git('show',source+':'+pinPath),'Update key mismatch between source and workflow')
+  return publicKeys(pins)
+}
+async function signedAsset(release,name,role,key) {
+  const unique=file=>{
+    const matches=release.assets.filter(a=>a.name===file)
+    assert(matches.length===1,'Expected one '+role+' '+file+'. Restore authenticated release metadata')
+    return matches[0]
+  }
+  const bytes=await readAsset(unique(name))
+  authenticate(key,bytes,await readAsset(unique(name+'.sig')),role,name)
+  log('verified signature',role,name,release.tag_name)
+  return bytes
+}
 async function catalog(chain,allowDraft) {
   const tags=new Map((await pages('/tags')).filter(x=>/^fork-(line-)?v/.test(x.name)).map(t=>[t.name,t.commit.sha]))
   const records=[]
@@ -79,14 +97,19 @@ async function catalog(chain,allowDraft) {
     }
     const rc=release.prerelease
     assert(release.immutable && tags.has(tag),'mutable or missing tag '+tag)
-    const receipt=release.assets.find(a=>a.name==='receipt.json')
-    assert(receipt,'missing receipt '+tag)
-    const r=JSON.parse(await readAsset(receipt))
+    const keys=keysFor(workflow)
+    const bytes=await signedAsset(release,'receipt.json','candidate',keys.candidate)
+    const r=JSON.parse(bytes)
     checkReceipt(r,chain)
     assert(tags.get(tag)===r.source && tag===(rc?r.tag:stableTag(r)),'tag conflict '+tag)
     tags.delete(tag)
-    verifySet(release.assets.filter(a=>a!==receipt && (rc || a.name!=='latest.json')).map(metadata),r.files)
-    if(!rc) assert(release.assets.some(a=>a.name==='latest.json'))
+    const metadataNames=['receipt.json','receipt.json.sig']
+    if(!rc) {
+      const latest=JSON.parse(await signedAsset(release,'latest.json','stable',keys.stable))
+      assert(latest.tag===tag && latest.candidate===r.tag && latest.receipt_sha256===digest(bytes),'Stable receipt mismatch')
+      metadataNames.push('latest.json','latest.json.sig')
+    }
+    verifySet(release.assets.filter(a=>!metadataNames.includes(a.name)).map(metadata),r.files)
     const producer=await request('/actions/runs/'+r.run)
     assert(producer.path==='.github/workflows/release-rc.yml' && producer.head_sha===r.workflow &&
       producer.event==='workflow_dispatch' && producer.head_branch==='main','unexpected producer')
@@ -172,7 +195,11 @@ async function main() {
   }
   const production=env.ENABLED==='true'
   assert(production || MODE==='admit','publication disabled')
-  if(production && MODE!=='stable') cleared(MERGE || workflow)
+  if(production && MODE!=='stable') {
+    cleared(MERGE || workflow)
+    keysFor(MERGE || workflow)
+  }
+  const signCandidate=MODE==='publish' && signer(keysFor(MERGE).candidate,env.UPDATE_SIGNING_KEY,'candidate')
   const allowDraft=d=>MODE==='line'?false:MODE==='stable'?d.tag_name===env.RC.split('-rc.')[0]:d.target_commitish===MERGE && d.prerelease
   const {records,draft}=await catalog(chain,allowDraft)
   if(MODE==='line') {
@@ -187,6 +214,7 @@ async function main() {
     log('promotion eligibility')
     const r=promote(records,env.RC)
     cleared(r.source)
+    const signStable=signer(keysFor(r.source).stable,env.UPDATE_SIGNING_KEY,'stable')
     const tag=stableTag(r)
     const existing=records.find(x=>x.tag===tag)
     if(existing) {
@@ -197,8 +225,9 @@ async function main() {
     const notes='Promoted from '+root+'/tag/'+r.tag+'\n\n'+changes(records,r,true)
     const platforms=Object.fromEntries(r.files.filter(f=>Object.hasOwn(packages,f.platform)).map(f=>
       [f.platform,{...f,url:root+'/download/'+tag+'/'+f.filename}]))
-    writeFileSync('out/latest.json',JSON.stringify({tag,candidate:r.tag,version:r.version,build:r.build,source:r.source,
+    writeFileSync('out/latest.json',JSON.stringify({tag,receipt_sha256:digest(readFileSync('out/receipt.json')),candidate:r.tag,version:r.version,build:r.build,source:r.source,
       notes,pub_date:r.release.published_at,release_page_url:root+'/tag/'+tag,platforms}))
+    writeFileSync('out/latest.json.sig',signStable(readFileSync('out/latest.json')))
     return writeRelease(r,true,'out',draft,notes,async id=>{
       const fresh=await catalog(chain,d=>d.id===id)
       assert.equal(promote(fresh.records,r.tag).source,r.source)
@@ -231,6 +260,7 @@ async function main() {
   }
   checkReceipt(receipt,chain)
   writeFileSync('out/receipt.json',JSON.stringify(receipt))
+  writeFileSync('out/receipt.json.sig',signCandidate(readFileSync('out/receipt.json')))
   const notes='Testing build\n\n'+changes(records,r,false)
   await writeRelease(r,false,'out',draft,notes,async id=>{
     const fresh=await catalog(chain,d=>d.id===id)
