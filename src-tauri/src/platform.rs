@@ -4581,7 +4581,7 @@ pub fn focus_main_window(app: &tauri::AppHandle) {
 pub(crate) fn check_cue_owner(current: Option<&str>, expected: &str) -> Result<(), String> {
   if current.is_some_and(|owner| owner != expected) {
     crate::observability::log_event("WARN", "identity",
-      &format!("op={} stage=cue-handler id={} foreign owner. Use manual sign-in",uuid::Uuid::new_v4(),crate::FORK_ID));
+      &format!("op={} stage=cue-handler id={} foreign owner. Use manual sign-in",uuid::Uuid::new_v4(),crate::APP_ID));
     return Err("Another app handles Cue links. Use manual sign-in. / 回调由其他应用处理，请手动登录。".into());
   }
   Ok(())
@@ -4600,14 +4600,16 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   use objc2_app_kit::NSWorkspace;
   use objc2_foundation::{NSString, NSURL};
   let relay_dir = app_data_dir.join("cue-relay");
-  let relay_app = relay_dir.join("Diehao Fork.app");
+  // Keep the registered path for profiles that already own a Cue relay.
+  let previous = relay_dir.join("Diehao Fork.app");
+  let relay_app = if previous.is_dir() { previous } else { relay_dir.join("Diehao.app") };
   let scheme = NSURL::URLWithString(&NSString::from_str("cuedev://login"))
     .ok_or("Cannot construct Cue scheme")?;
   if let Some(handler) = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&scheme) {
     let owner = handler.path().ok_or("Unknown Cue handler. Use manual sign-in.")?.to_string();
     check_cue_owner(Some(&owner), relay_app.to_str().ok_or("Invalid relay path")?)?;
   }
-  const RELAY_MARKER: &str = "fork-1";
+  const RELAY_MARKER: &str = "fork-2";
   let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
   let _ = std::fs::create_dir_all(app_data_dir);
 
@@ -4655,8 +4657,8 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
     r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
   let plutil_args: [&[&str]; 5] = [
     &["-replace", "CFBundleIdentifier", "-string", "io.github.z-m-huang.diehao.cue-relay"],
-    &["-replace", "CFBundleName", "-string", "Diehao Fork"],
-    &["-replace", "CFBundleDisplayName", "-string", "Diehao Fork"],
+    &["-replace", "CFBundleName", "-string", "Diehao"],
+    &["-replace", "CFBundleDisplayName", "-string", "Diehao"],
     &["-replace", "LSUIElement", "-bool", "true"],
     &["-replace", "CFBundleURLTypes", "-json", url_types_json],
   ];

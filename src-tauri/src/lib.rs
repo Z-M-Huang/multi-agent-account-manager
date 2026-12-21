@@ -1351,9 +1351,9 @@ async fn set_app_language(
   #[cfg(desktop)]
   {
     let (toggle, quit, tooltip) = if english {
-      ("Show / Hide Window", "Quit Diehao Fork", "Diehao Fork · AI Account Manager")
+      ("Show / Hide Window", "Quit Diehao", "Diehao · AI Account Manager")
     } else {
-      ("显示 / 隐藏窗口", "退出叠号（独立分支）", "叠号（独立分支） · AI 助手账号切换器")
+      ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
     };
     let items = app.state::<TrayItems>();
     items.toggle.set_text(toggle).map_err(|err| err.to_string())?;
@@ -2747,7 +2747,7 @@ async fn account_logout(
   webview: tauri::Webview,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("仅账号管理页可以退出叠号（独立分支）账号".to_string());
+    return Err("仅账号管理页可以退出叠号账号".to_string());
   }
   mgr.account_logout(&app).await
 }
@@ -3449,26 +3449,52 @@ async fn window_control(
 }
 
 #[cfg(desktop)]
-fn fork_data_dir(root: &std::path::Path, identifier: &str) -> Option<std::path::PathBuf> {
-  (identifier == FORK_ID).then(|| root.join(identifier))
+fn desktop_data_dir(root: &std::path::Path, identifier: &str) -> Option<std::path::PathBuf> {
+  (identifier == APP_ID).then(|| root.join(identifier))
 }
 
+// The updater validates the entire release manifest on every platform.
+pub(crate) const WINDOWS_ID: &str = "com.ldjx.accountmanager";
 pub(crate) const FORK_ID: &str = "io.github.z-m-huang.diehao";
+#[cfg(windows)]
+pub(crate) const APP_ID: &str = WINDOWS_ID;
+#[cfg(not(windows))]
+pub(crate) const APP_ID: &str = FORK_ID;
+
+// macOS embeds a single Info.plist symbol per binary, including test binaries.
+fn app_context() -> tauri::Context<tauri::Wry> {
+  tauri::generate_context!()
+}
 
 #[cfg(all(test, desktop))]
 #[test]
-fn fork_identity_paths_do_not_follow_upstream() {
+fn fork_identity_uses_upstream_profile_only_on_windows() {
   let root = tempfile::tempdir().unwrap();
-  let upstream = root.path().join("com.ldjx.accountmanager");
-  std::fs::create_dir(&upstream).unwrap();
-  let marker = upstream.join("cue-callback-port");
-  std::fs::write(&marker, "original").unwrap();
-  assert!(fork_data_dir(root.path(), "com.ldjx.accountmanager").is_none());
-  let first = fork_data_dir(root.path(), FORK_ID).unwrap();
-  std::fs::create_dir(&first).unwrap();
-  std::fs::write(first.join("cue-callback-port"), "fork").unwrap();
-  assert_eq!(fork_data_dir(root.path(), FORK_ID).unwrap(), first);
-  assert_eq!(std::fs::read_to_string(marker).unwrap(), "original");
+  let (expected, other) = if cfg!(windows) { (WINDOWS_ID, FORK_ID) } else { (FORK_ID, WINDOWS_ID) };
+  let context = app_context();
+  assert_eq!(context.config().identifier, expected);
+  assert_eq!(context.config().product_name.as_deref(), Some("Diehao"));
+  assert!(desktop_data_dir(root.path(), other).is_none());
+  for id in [expected, other] {
+    let dir = root.path().join(id);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("cue-callback-port"), id).unwrap();
+    let mut profile = storage::load_or_migrate_store(&dir.join("accounts.json"));
+    profile.store.accounts.push(serde_json::from_value(serde_json::json!({
+      "providerId": "cue", "uuid": "00000000-0000-4000-8000-000000000001",
+      "alias": id, "createdAtMs": 1
+    })).unwrap());
+    profile.store.settings.ui_zoom_percent = if id == WINDOWS_ID { 110 } else { 90 };
+    profile.storage.save(&mut profile.store, storage::MessageWrites::All).unwrap();
+  }
+  let active = desktop_data_dir(root.path(), &context.config().identifier).unwrap();
+  let reopened = storage::load_or_migrate_store(&active.join("accounts.json"));
+  assert!(reopened.storage.error().is_none());
+  assert_eq!(reopened.store.accounts[0].alias, expected);
+  assert_eq!(reopened.store.settings.ui_zoom_percent, if cfg!(windows) { 110 } else { 90 });
+  assert_eq!(std::fs::read_to_string(active.join("cue-callback-port")).unwrap(), expected);
+  std::fs::write(active.join("cue-callback-port"), "updated").unwrap();
+  assert_eq!(std::fs::read_to_string(root.path().join(other).join("cue-callback-port")).unwrap(), other);
 }
 
 #[cfg(desktop)]
@@ -3502,7 +3528,7 @@ fn try_forward_cue_callback_from_cli(identifier: &str) -> bool {
     return false;
   };
   let op = uuid::Uuid::new_v4();
-  let Some(app_data_dir) = dirs::data_dir().and_then(|root| fork_data_dir(&root, identifier)) else {
+  let Some(app_data_dir) = dirs::data_dir().and_then(|root| desktop_data_dir(&root, identifier)) else {
     eprintln!("[ERROR] [identity] op={op} stage=callback invalid application data root");
     return true;
   };
@@ -3546,8 +3572,8 @@ fn try_forward_cue_callback_from_cli(identifier: &str) -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   let _ = rustls::crypto::ring::default_provider().install_default();
-  let context = tauri::generate_context!();
-  if context.config().identifier != FORK_ID {
+  let context = app_context();
+  if context.config().identifier != APP_ID {
     eprintln!("[ERROR] [identity] op={} unexpected identifier, verify installation", uuid::Uuid::new_v4());
     return;
   }
@@ -3600,15 +3626,15 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir().inspect_err(|_| {
-        eprintln!("[ERROR] [identity] op={} id={FORK_ID} root=app_data unavailable, check storage permissions", uuid::Uuid::new_v4());
+        eprintln!("[ERROR] [identity] op={} id={APP_ID} root=app_data unavailable, check storage permissions", uuid::Uuid::new_v4());
       })?;
       #[cfg(desktop)]
-      if dirs::data_dir().and_then(|root| fork_data_dir(&root, FORK_ID)).as_ref() != Some(&app_data_dir) {
-        eprintln!("[ERROR] [identity] op={} id={FORK_ID} root=app_data unexpected, verify fork installation", uuid::Uuid::new_v4());
+      if dirs::data_dir().and_then(|root| desktop_data_dir(&root, APP_ID)).as_ref() != Some(&app_data_dir) {
+        eprintln!("[ERROR] [identity] op={} id={APP_ID} root=app_data unexpected, verify installation", uuid::Uuid::new_v4());
         return Err("Unexpected application data root".into());
       }
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
-      observability::log_event("INFO", "identity", &format!("op={} startup id={FORK_ID} root=app_data", uuid::Uuid::new_v4()));
+      observability::log_event("INFO", "identity", &format!("op={} startup id={APP_ID} root=app_data", uuid::Uuid::new_v4()));
       app.manage(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
@@ -3618,7 +3644,7 @@ pub fn run() {
 
         let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号（独立分支）", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -3627,7 +3653,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号（独立分支） · AI 助手账号切换器")
+          .tooltip("叠号 · AI 助手账号切换器")
           .show_menu_on_left_click(false)
           .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),

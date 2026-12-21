@@ -9,7 +9,7 @@
 ## 开始第一次对话
 
 1. 在[本分支的发布页](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)选择适合设备的稳定版。如果还没有稳定版，请先查看[源码构建与贡献](docs/development/README.zh-CN.md)。预发布版仅供测试。
-2. 打开 **Diehao Fork**，在通讯录选择服务，点击 **新增账号** 并登录。本分支使用独立存储，不会自动导入原版账号。
+2. 打开 **Diehao（叠号）**。Windows 上覆盖升级原版后会沿用原有账号和设置。如需添加账号，在通讯录选择服务，点击 **新增账号** 并登录。
 3. 选择刚添加的账号，发送第一条消息。想比较回答时，再添加一个账号并创建群聊。
 
 支持 Windows、macOS、Android 和 iOS。iOS 需自行签名。详见[安装与更新](docs/installation/README.zh-CN.md)。

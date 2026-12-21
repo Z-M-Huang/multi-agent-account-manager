@@ -14,7 +14,7 @@ export const git = (...args) => execFileSync('git',args,{encoding:'utf8',maxBuff
 export const sha = /^[a-f0-9]{40}$/
 export const hash = /^[a-f0-9]{64}$/
 export const packages = {
-  windows:['account-manager-windows-x64-setup.exe',id,'unsigned'],
+  windows:['account-manager-windows-x64-setup.exe','com.ldjx.accountmanager','unsigned'],
   macos:['account-manager-macos-universal.app.tar.gz',id,'adhoc'],
   dmg:['account-manager-macos-universal.dmg',id,'unsigned'],
   ios:['account-manager-ios-unsigned.ipa',id,'self-sign'],

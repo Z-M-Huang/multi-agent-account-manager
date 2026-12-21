@@ -15,11 +15,11 @@ if [[ "$1" == ios ]]; then
   apps=("$tmp"/Payload/*.app)
   [[ ${#apps[@]} == 1 && ! -e "${apps[0]}/_CodeSignature" ]]
   inspect "${apps[0]}"
-  [[ $(plutil -extract CFBundleDisplayName raw "${apps[0]}/Info.plist") == 'Diehao Fork' ]]
+  [[ $(plutil -extract CFBundleDisplayName raw "${apps[0]}/Info.plist") == 'Diehao' ]]
   diff -r src-tauri/legal "${apps[0]}/legal"
   exit
 fi
-name='Diehao Fork.app'
+name='Diehao.app'
 dir=src-tauri/target/universal-apple-darwin/release/bundle/macos
 app="$dir/$name"
 codesign --force --deep --sign - "$app"
@@ -32,7 +32,7 @@ ln -s /Applications "$tmp/stage/Applications"
 size_kib=$(du -sk "$app" | cut -f1)
 df -h "$tmp" out
 echo "release DMG payload_kib=$size_kib headroom_mib=128"
-hdiutil create -size "$((size_kib + 128 * 1024))k" -fs HFS+ -volname "Diehao Fork" \
+hdiutil create -size "$((size_kib + 128 * 1024))k" -fs HFS+ -volname "Diehao" \
   -srcfolder "$tmp/stage" -format UDZO out/account-manager-macos-universal.dmg
 hdiutil attach -readonly -nobrowse -mountpoint "$tmp/mounted" out/*.dmg
 trap 'hdiutil detach "$tmp/mounted" && rm -rf "$tmp"' EXIT
@@ -42,6 +42,6 @@ for location in archive mounted; do
   contents="$tmp/$location/$name/Contents"
   inspect "$contents"
   codesign --verify --deep --strict "$tmp/$location/$name"
-  lipo "$contents/MacOS/diehao-fork" -verify_arch arm64 x86_64
+  lipo "$contents/MacOS/diehao" -verify_arch arm64 x86_64
   diff -r src-tauri/legal "$contents/Resources/legal"
 done

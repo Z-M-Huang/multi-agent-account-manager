@@ -2,11 +2,13 @@
 
 [Home](../../README.md) · [简体中文](README.zh-CN.md)
 
-Publishing is disabled. [Issue #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) tracks production Android signing and upgrade checks. Every PR merged to main, including documentation, triggers verification. Run Build installers manually on main for a dry run. Verification uploads nothing. The unsigned Android release APK cannot be installed. A disposable key signs only a copy. macOS uses ad hoc signing, Windows is unsigned and iOS requires self-signing. The browser companion ships separately.
+Automated publishing is disabled. [Issue #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) tracks production Android signing and upgrade checks. Every PR merged to main, including documentation, triggers verification. Run Build installers manually on main for a dry run. Ordinary verification and dry runs upload nothing. The unsigned Android release APK cannot be installed. A disposable key signs only a copy. macOS uses ad hoc signing, Windows is unsigned and iOS requires self-signing. The browser companion ships separately.
+
+For a manual Windows release, run **Build installers** on `main` with `windows_version` set to the version (e.g. `1.0.1`) and `source` set to the full merge SHA. CI retains only the tested unsigned Windows installer for one day. Verify the commit, version and SHA-256 against the build log before publishing manually. This workflow does not publish a release.
 
 ## Before activation
 
-1. Complete the [distribution review](../licensing/README.md). Verify platform IDs, side-by-side installation, relaunch, sign-in conflicts, same-version upgrades and uninstall on devices. Check that upstream data survives. Exclude private overlays.
+1. Complete the [distribution review](../licensing/README.md). On Windows, upgrade upstream in place and verify that one Diehao entry remains and existing accounts open. On other platforms, verify separate installation and data. Check relaunch, sign-in conflicts, same-version upgrades and uninstall on devices. Exclude private overlays.
 2. Protect main and tags. Review old branches and historical workflows. Have an administrator enable and record immutable releases. Keep administration access outside Actions.
 3. Put the four secrets below only in a main-restricted fork-signing environment. Set the two repository variables to lowercase SHA-256 values for the certificate and clearance file. Treat intermediate artifacts as public. Retain them for one day.
 4. Set FORK_RELEASES_ENABLED to true only after separate approval. Missing prerequisites block publication.

@@ -30,8 +30,8 @@ if [[ "$1" == inspect ]]; then
   package=io.github.z_m_huang.diehao
   grep -F "package: name='$package' versionCode='$DIEHAO_BUILD' versionName='$VERSION'" <<<"$badging"
   grep -F "launchable-activity: name='$package.MainActivity'" <<<"$badging"
-  grep -F "application-label:'Diehao Fork'" <<<"$badging"
-  grep -F "application-label-zh:'叠号（独立分支）'" <<<"$badging"
+  grep -F "application-label:'Diehao'" <<<"$badging"
+  grep -F "application-label-zh:'叠号'" <<<"$badging"
   grep -Fx "native-code: 'arm64-v8a'" <<<"$badging"
   if grep -q 'application-debuggable' <<<"$badging"; then exit 1; fi
   manifest=$("$tools/aapt" dump xmltree "$input" AndroidManifest.xml)
