@@ -3461,12 +3461,17 @@ pub(crate) const APP_ID: &str = WINDOWS_ID;
 #[cfg(not(windows))]
 pub(crate) const APP_ID: &str = FORK_ID;
 
+// macOS embeds a single Info.plist symbol per binary, including test binaries.
+fn app_context() -> tauri::Context<tauri::Wry> {
+  tauri::generate_context!()
+}
+
 #[cfg(all(test, desktop))]
 #[test]
 fn fork_identity_uses_upstream_profile_only_on_windows() {
   let root = tempfile::tempdir().unwrap();
   let (expected, other) = if cfg!(windows) { (WINDOWS_ID, FORK_ID) } else { (FORK_ID, WINDOWS_ID) };
-  let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+  let context = app_context();
   assert_eq!(context.config().identifier, expected);
   assert_eq!(context.config().product_name.as_deref(), Some("Diehao"));
   assert!(desktop_data_dir(root.path(), other).is_none());
@@ -3567,7 +3572,7 @@ fn try_forward_cue_callback_from_cli(identifier: &str) -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   let _ = rustls::crypto::ring::default_provider().install_default();
-  let context = tauri::generate_context!();
+  let context = app_context();
   if context.config().identifier != APP_ID {
     eprintln!("[ERROR] [identity] op={} unexpected identifier, verify installation", uuid::Uuid::new_v4());
     return;
