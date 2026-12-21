@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Diehao Fork",
+  "productName": "Diehao",
   "version": "0.9.6",
   "identifier": "io.github.z-m-huang.diehao",
   "build": {
@@ -44,7 +44,7 @@
     ],
     "publisher": "Z-M-Huang",
     "homepage": "https://github.com/Z-M-Huang/multi-agent-account-manager",
-    "longDescription": "Modified by Z-M-Huang for the independent Diehao fork. This configuration uses a separate application identity and installation name."
+    "longDescription": "Modified by Z-M-Huang for the independent Diehao fork. Windows upgrades the upstream installation in place."
   },
-  "mainBinaryName": "diehao-fork"
+  "mainBinaryName": "diehao"
 }

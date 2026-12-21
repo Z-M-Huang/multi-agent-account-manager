@@ -71,6 +71,16 @@ test('workflow parser, pinned actions, trust and permissions',async()=>{
     assert.doesNotMatch(files[name],/^\s+push:/m)
   }
   assert.equal(files['build-installers.yml'].match(/if: inputs.production && vars.FORK_RELEASES_ENABLED/g).length,5)
+  const installers=files['build-installers.yml']
+  const [manual,reusable]=installers.split('  workflow_call:')
+  assert.match(manual,/workflow_dispatch:\n    inputs:\n      windows_version:/)
+  assert.doesNotMatch(reusable.split('permissions:')[0],/windows_version/)
+  const windows=installers.split('  windows:\n    name: Windows')[1].split('\n  macos:')[0]
+  assert(windows.includes("VERSION: ${{ inputs.windows_version || inputs.version || '1.0.0' }}"))
+  const upload=windows.split('      - name: Retain tested Windows installer')[1].split('      - id: upload')[0]
+  assert(windows.indexOf('./scripts/release/windows.ps1')>=0 && windows.indexOf('./scripts/release/windows.ps1')<windows.indexOf(upload))
+  assert(upload.includes(`if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.workflow_ref == '${repo}/.github/workflows/build-installers.yml@refs/heads/main' && inputs.windows_version != '' && !inputs.production`))
+  assert.match(upload,/path: out\/account-manager-windows-x64-setup\.exe\n          if-no-files-found: error\n          retention-days: 1/)
   assert.match(files['codeql.yml'],/actions, javascript-typescript, rust/)
 })
 test('merge, squash, rebase and docs-only history including queue recovery',t=>{
@@ -175,7 +185,7 @@ test('partial draft only admits exact original bytes, retry and corrupt files',t
   assert.throws(()=>verifySet(damaged,plan,true))
   assert.deepEqual(filesIn(dir),damaged)
 })
-test('build stamps and stale Android project rejection',t=>{
+for(const version of ['1.0.0','1.0.1']) test(`build stamps ${version} and stale Android project rejection`,t=>{
   assert.equal(apple(10001),'1.0.1')
   assert.throws(()=>apple(100000000))
   assert.throws(()=>versionOf('v1.0.0'))
@@ -184,17 +194,24 @@ test('build stamps and stale Android project rejection',t=>{
     mkdirSync(dirname(dir+'/'+path),{recursive:true})
     copyFileSync(path,dir+'/'+path)
   }
-  for(const path of ['package.json','package-lock.json','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/tauri.conf.json','src-tauri/tauri.desktop.conf.json','scripts/sync-android-resources.mjs','LICENSE',...readdirSync('docs/licensing').map(x=>'docs/licensing/'+x)]) copy(path)
-  const env={...process.env,VERSION:'1.0.0',DIEHAO_BUILD:'10001',PRODUCTION:'false'}
+  for(const path of ['package.json','package-lock.json','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/tauri.conf.json','src-tauri/tauri.windows.conf.json','src-tauri/tauri.desktop.conf.json','scripts/sync-android-resources.mjs','LICENSE',...readdirSync('docs/licensing').map(x=>'docs/licensing/'+x)]) copy(path)
+  const env={...process.env,VERSION:version,DIEHAO_BUILD:'10001',PRODUCTION:'false'}
   execFileSync(process.execPath,[resolve('scripts/release/stamp.mjs')],{cwd:dir,env})
   const cfg=JSON.parse(read(dir+'/src-tauri/tauri.conf.json'))
-  assert.equal(cfg.version,'1.0.0')
+  assert.equal(cfg.version,version)
   assert.equal(JSON.parse(read(dir+'/package.json')).version,cfg.version)
   assert.equal(JSON.parse(read(dir+'/package-lock.json')).packages[''].version,cfg.version)
   for(const file of ['Cargo.toml','Cargo.lock']) {
-    assert.match(read(dir+'/src-tauri/'+file),/name = "multi-agent-account-manager"\r?\nversion = "1\.0\.0"/)
+    assert(read(dir+'/src-tauri/'+file).replaceAll('\r\n','\n').includes(`name = "multi-agent-account-manager"\nversion = "${version}"`))
   }
   assert.equal(cfg.identifier,id)
+  assert.equal(cfg.productName,'Diehao')
+  assert.equal(cfg.mainBinaryName,'diehao')
+  const windows={...cfg,...JSON.parse(read(dir+'/src-tauri/tauri.windows.conf.json'))}
+  assert.equal(windows.mainBinaryName,'multi-agent-account-manager')
+  assert.equal(windows.identifier,'com.ldjx.accountmanager')
+  assert.equal(windows.identifier,packages.windows[1])
+  for(const platform of ['macos','dmg','ios']) assert.equal(cfg.identifier,packages[platform][1])
   assert.equal(cfg.bundle.android.versionCode,10001)
   assert.equal(cfg.bundle.iOS.bundleVersion,'1.0.1')
   assert.equal(cfg.identifier.replaceAll('-','_'),packages.android[1])
@@ -205,6 +222,16 @@ test('build stamps and stale Android project rejection',t=>{
   const attempt=spawnSync(process.execPath,['scripts/sync-android-resources.mjs'],{cwd:dir,encoding:'utf8'})
   assert.notEqual(attempt.status,0)
   assert.match(attempt.stderr,/Stale Android/)
+  writeFileSync(app+'/build.gradle.kts',`applicationId = "${packages.android[1]}"`)
+  mkdirSync(dir+'/src-tauri/icons/android',{recursive:true})
+  const values=app+'/src/main/res/values'
+  mkdirSync(values,{recursive:true})
+  writeFileSync(values+'/strings.xml','<resources><string name="app_name">old</string><string name="main_activity_title">old</string></resources>')
+  execFileSync(process.execPath,['scripts/sync-android-resources.mjs'],{cwd:dir})
+  for(const [suffix,label] of [['','Diehao'],['-zh','叠号']]) {
+    const xml=read(values+suffix+'/strings.xml')
+    for(const key of ['app_name','main_activity_title']) assert(xml.includes(`<string name="${key}">"${label}"</string>`))
+  }
 })
 
 test('real admission, release and promotion over loopback with disposable history',async t=>{

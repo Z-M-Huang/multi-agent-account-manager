@@ -41,7 +41,7 @@ ${StrLoc}
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
-!define INSTALLDIRNAME "Diehao Fork"
+!define INSTALLDIRNAME "${PRODUCTNAME}"
 !define VERSION "{{version}}"
 !define VERSIONWITHBUILD "{{version_with_build}}"
 !define HOMEPAGE "{{homepage}}"
@@ -66,9 +66,11 @@ ${StrLoc}
 !define WEBVIEW2BOOTSTRAPPERPATH "{{webview2_bootstrapper_path}}"
 !define WEBVIEW2INSTALLERPATH "{{webview2_installer_path}}"
 !define MINIMUMWEBVIEW2VERSION "{{minimum_webview2_version}}"
-!define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}"
-!define MANUKEY "Software\${MANUFACTURER}"
-!define MANUPRODUCTKEY "${MANUKEY}\${PRODUCTNAME}"
+; Keep the per-user keys from upstream NSIS. DisplayName and Publisher are visible in Settings.
+!define UPSTREAMNAME "叠号"
+!define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UPSTREAMNAME}"
+!define MANUKEY "Software\ldjx"
+!define MANUPRODUCTKEY "${MANUKEY}\${UPSTREAMNAME}"
 !define UNINSTALLERSIGNCOMMAND "{{uninstaller_sign_cmd}}"
 !define ESTIMATEDSIZE "{{estimated_size}}"
 !define STARTMENUFOLDER "{{start_menu_folder}}"
@@ -80,6 +82,7 @@ Var WixMode
 Var OldMainBinaryName
 Var ReinstallDir
 Var ReinstallProof
+Var UpstreamUpgrade
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -191,11 +194,34 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   ${If} $R8 != "${BUNDLEID}"
   ${OrIfNot} ${FileExists} "${DIR}\${MAINBINARYNAME}.exe"
     SetErrorLevel 32
-    Abort "Diehao Fork cannot modify an installation with a different identity."
+    Abort "Diehao cannot modify an installation with a different identity."
   ${EndIf}
 !macroend
 
 Function GuardForkTarget
+  ; Upstream NSIS has no marker. Only adopt the registered installation, never
+  ; run its uninstall command or offer to delete the profile during the upgrade.
+  ${If} $UpstreamUpgrade = 1
+    ReadRegStr $R8 SHCTX "${MANUPRODUCTKEY}" ""
+    StrCmp $R8 "$INSTDIR" 0 invalid_upstream
+    ReadRegStr $R8 SHCTX "${UNINSTKEY}" "InstallLocation"
+    StrCmp $R8 '"$INSTDIR"' 0 invalid_upstream
+    ReadRegStr $R8 SHCTX "${UNINSTKEY}" "DisplayName"
+    StrCmp $R8 "${UPSTREAMNAME}" 0 invalid_upstream
+    ReadRegStr $R8 SHCTX "${UNINSTKEY}" "Publisher"
+    StrCmp $R8 "ldjx" 0 invalid_upstream
+    ReadRegStr $R8 SHCTX "${UNINSTKEY}" "MainBinaryName"
+    StrCmp $R8 "${MAINBINARYNAME}.exe" 0 invalid_upstream
+    ReadRegStr $R8 SHCTX "${UNINSTKEY}" "UninstallString"
+    StrCmp $R8 '"$INSTDIR\uninstall.exe"' 0 invalid_upstream
+    IfFileExists "$INSTDIR\.diehao-install.ini" invalid_upstream
+    IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 invalid_upstream
+    IfFileExists "$INSTDIR\uninstall.exe" 0 invalid_upstream
+    Return
+    invalid_upstream:
+      SetErrorLevel 32
+      Abort "Cannot verify the existing Diehao installation."
+  ${EndIf}
   ; The in-place uninstaller removes both ownership files but preserves user files.
   ${If} $ReinstallDir != ""
   ${AndIf} $INSTDIR == $ReinstallDir
@@ -267,6 +293,7 @@ Function FindWixInstall
 FunctionEnd
 
 Function PageReinstall
+  ${IfThen} $UpstreamUpgrade = 1 ${|} Abort ${|}
   ; Uninstall previous WiX installation if exists.
   Call FindWixInstall
   ${If} $R6 != ""
@@ -417,7 +444,7 @@ Function PageLeaveReinstall
     ClearErrors
 
     ${If} $WixMode = 1
-      Abort "Diehao Fork has no legacy MSI installations."
+      Abort "Diehao has no legacy MSI installations."
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
       !insertmacro RequireForkInstall "$4"
@@ -475,7 +502,11 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+Function SkipDirectory
+  ${IfThen} $UpstreamUpgrade = 1 ${|} Abort ${|}
+  Call SkipIfPassive
+FunctionEnd
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipDirectory
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -619,6 +650,23 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
+  ReadRegStr $R8 SHCTX "${UNINSTKEY}" "DisplayName"
+  ${If} $R8 == "${UPSTREAMNAME}"
+    StrCpy $UpstreamUpgrade 1
+    Call GuardForkTarget
+    ReadRegStr $R8 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    nsis_tauri_utils::SemverCompare "${VERSION}" $R8
+    Pop $R8
+    ${If} $R8 = -1
+      SetErrorLevel 32
+      Abort "$(silentDowngrades)"
+    ${EndIf}
+  ${ElseIf} $R8 != ""
+  ${AndIf} $R8 != "${PRODUCTNAME}"
+    SetErrorLevel 32
+    Abort "The existing registration belongs to another application."
+  ${EndIf}
+
   ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
   ; silent, passive and update
   !if "${ALLOWDOWNGRADES}" == "false"
@@ -744,6 +792,14 @@ Section WebView2
   ${EndIf}
 SectionEnd
 
+!macro UpgradeShortcut DIR
+  !insertmacro IsShortcutTarget "${DIR}\${UPSTREAMNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $0
+  ${If} $0 = 1
+    Rename "${DIR}\${UPSTREAMNAME}.lnk" "${DIR}\${PRODUCTNAME}.lnk"
+  ${EndIf}
+!macroend
+
 Section Install
   Call GuardForkTarget
   Call ClearReinstallProof
@@ -802,7 +858,7 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
   !endif
 
-  ; This fork has never shipped a different binary name.
+  ; Upstream and this build use the same executable. Ignore any other name.
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
   ${If} $OldMainBinaryName != ""
   ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
@@ -832,6 +888,11 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "URLUpdateInfo" "${HOMEPAGE}"
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
+
+  ${If} $UpstreamUpgrade = 1
+    !insertmacro UpgradeShortcut "$SMPROGRAMS"
+    !insertmacro UpgradeShortcut "$DESKTOP"
+  ${EndIf}
 
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application

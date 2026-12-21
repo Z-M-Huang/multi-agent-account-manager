@@ -9,7 +9,7 @@ Diehao keeps your AI accounts in separate sessions. Chat with one assistant, com
 ## Start a conversation
 
 1. Choose a stable download for your device from [this fork’s Releases](https://github.com/Z-M-Huang/multi-agent-account-manager/releases). If there’s no stable build yet, see [Build from source](docs/development/README.md). Prereleases are for testing.
-2. Open **Diehao Fork**, choose a provider in Contacts, select **Add account** and sign in. This fork starts with separate storage and leaves your original accounts in place.
+2. Open **Diehao**. On Windows, upgrading the original installation keeps your existing profile. To add an account, choose a provider in Contacts, select **Add account** and sign in.
 3. Select the account and send a message. To compare answers, add another account and start a group.
 
 Available targets include Windows, macOS, Android and iOS. The iOS app requires self-signing. See [Installation and upgrades](docs/installation/README.md).

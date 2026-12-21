@@ -10,7 +10,7 @@ const expectedId = identifier.replaceAll("-", "_");
 if (gradle.match(/\bapplicationId\s*=\s*"([^"]+)"/)?.[1] !== expectedId) {
   throw new Error("Stale Android project. Initialize Android in a fresh checkout.");
 }
-const zhAppLabel = "叠号（独立分支）";
+const zhAppLabel = "叠号";
 const enAppLabel = productName;
 
 cpSync(source, destination, { recursive: true });

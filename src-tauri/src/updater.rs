@@ -99,7 +99,7 @@ pub struct UpdateProgressEvent {
 const REPOSITORY: &str = "Z-M-Huang/multi-agent-account-manager";
 const ANDROID_ID: &str = "io.github.z_m_huang.diehao";
 const TARGETS: [(&str, &str, &str, &str); 6] = [
-  ("windows", "account-manager-windows-x64-setup.exe", crate::FORK_ID, "unsigned"),
+  ("windows", "account-manager-windows-x64-setup.exe", crate::WINDOWS_ID, "unsigned"),
   ("macos", "account-manager-macos-universal.app.tar.gz", crate::FORK_ID, "adhoc"),
   ("dmg", "account-manager-macos-universal.dmg", crate::FORK_ID, "unsigned"),
   ("ios", "account-manager-ios-unsigned.ipa", crate::FORK_ID, "self-sign"),
@@ -425,7 +425,7 @@ async fn update_metadata(app: &AppHandle, url: &str, op: &uuid::Uuid) -> Result<
   let start = std::time::Instant::now();
   log_update("INFO",op,&format!("GET {url} attempt=1 timeout=25s"));
   let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(25),
-    fetch_text_with_status(app,url,"Diehao-Fork",Some("application/json")))
+    fetch_text_with_status(app,url,"Diehao",Some("application/json")))
     .await.map_err(|_| "Metadata timeout after 25s")?
     .map_err(|_| "Metadata transport failure. Check connectivity and TLS.")?;
   log_update("INFO",op,&format!("GET status={status} bytes={} ms={} omitted=headers,redirect,body",body.len(),start.elapsed().as_millis()));
@@ -682,7 +682,7 @@ fn require_fork_bundle(path: &std::path::Path) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn inspect_bundle(path: &std::path::Path) -> Result<(), String> {
-  if path.is_symlink() || path.file_name() != Some(std::ffi::OsStr::new("Diehao Fork.app")) {
+  if path.is_symlink() || path.file_name() != Some(std::ffi::OsStr::new("Diehao.app")) {
     return Err("Unexpected fork bundle path".into());
   }
   let out = std::process::Command::new("/usr/bin/plutil")
@@ -938,7 +938,7 @@ async fn install_selected(app: &AppHandle, req: InstallUpdateRequest, op: &uuid:
   validate_selection(&req, &latest).inspect_err(|reason| log_update("WARN", op, reason))?;
   let validated_url = Url::parse(&req.download_url).map_err(|_| "Invalid stable URL")?;
   let filename = req.filename.ok_or("Missing filename")?;
-  let user_agent = format!("Diehao-Fork/{}", app.package_info().version);
+  let user_agent = format!("Diehao/{}", app.package_info().version);
   log_update("INFO", op, &format!("selected={} file={filename} size={:?} digest={:?} timeout=600s", req.version, latest.size, latest.sha256));
   hand_off(app, validated_url, filename, user_agent, req.sha256, latest.size).await
     .map_err(|err| {
@@ -1778,7 +1778,7 @@ mod tests {
   #[test]
   fn diagnostic_export() {
     let tmp = tempfile::tempdir().unwrap();
-    crate::observability::init(tmp.path().join(crate::FORK_ID));
+    crate::observability::init(tmp.path().join(crate::APP_ID));
     let op = uuid::Uuid::new_v4();
     let start = std::time::Instant::now();
     let first = uuid::Uuid::new_v4();
@@ -1803,7 +1803,7 @@ mod tests {
   #[test]
   fn fork_identity_rejects_other_bundle() {
     let tmp = tempfile::tempdir().unwrap();
-    let app = tmp.path().join("Diehao Fork.app");
+    let app = tmp.path().join("Diehao.app");
     std::fs::create_dir_all(app.join("Contents")).unwrap();
     for id in ["com.ldjx.accountmanager",crate::FORK_ID] {
       std::fs::write(app.join("Contents/Info.plist"),format!("<plist><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>")).unwrap();

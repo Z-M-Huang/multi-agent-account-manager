@@ -2515,7 +2515,7 @@
   #[test]
   fn fork_identity_accepts_only_live_local_returns_once() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("omitted-test-marker").join(crate::FORK_ID);
+    let path = tmp.path().join("omitted-test-marker").join(crate::APP_ID);
     crate::observability::init(path.clone());
     #[cfg(desktop)]
     assert!(crate::platform::check_cue_owner(Some("omitted-test-marker"), "fork").is_err());
@@ -2536,7 +2536,7 @@
     let (logs, _) = crate::observability::read_sanitized_logs(256*1024);
     #[cfg(desktop)]
     assert!(logs.lines().any(|line| line.contains("[WARN] [identity] op=") &&
-      line.contains("stage=cue-handler") && line.contains(crate::FORK_ID) &&
+      line.contains("stage=cue-handler") && line.contains(crate::APP_ID) &&
       line.contains("foreign owner. Use manual sign-in")));
     for reason in ["missing state", "unknown or repeated state", "expired request"] {
       assert!(logs.lines().any(|line| line.contains("[WARN] [identity] op=") &&

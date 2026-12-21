@@ -70,12 +70,12 @@ for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "li
         if anchor in text:
             text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
-text = re.sub(r"(?m)^([ \t]*PRODUCT_NAME:).*$", r"\1 DiehaoFork", text)
-text = re.sub(r"(?m)^([ \t]*CFBundleDisplayName:).*$", r"\1 Diehao Fork", text)
+text = re.sub(r"(?m)^([ \t]*PRODUCT_NAME:).*$", r"\1 Diehao", text)
+text = re.sub(r"(?m)^([ \t]*CFBundleDisplayName:).*$", r"\1 Diehao", text)
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: Diehao Fork\n        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDisplayName: Diehao\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):

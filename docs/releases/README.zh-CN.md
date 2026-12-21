@@ -2,11 +2,13 @@
 
 [首页](../../README.zh-CN.md) · [English](README.md)
 
-当前禁止发布。[问题 #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) 跟踪 Android 正式签名及升级测试。每个合并到 main 的 PR（含文档）均触发验证。可在 main 手动运行 Build installers。验证模式不上传文件，Android 无签名 APK 无法安装，临时密钥只签副本。macOS 使用临时本机签名，Windows 无签名，iOS 需自行签名。浏览器扩展单独打包。
+当前未启用自动发布。[问题 #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) 跟踪 Android 正式签名及升级测试。每个合并到 main 的 PR（含文档）均触发验证。可在 main 手动运行 Build installers。常规验证和试运行均不上传文件，Android 无签名 APK 无法安装，临时密钥只签副本。macOS 使用临时本机签名，Windows 无签名，iOS 需自行签名。浏览器扩展单独打包。
+
+手动发布 Windows 版本时，在 `main` 上运行 **Build installers**，将 `windows_version` 设为版本号（如 `1.0.1`），将 `source` 设为完整的合并提交 SHA。CI 仅保留通过测试的未签名 Windows 安装程序，保留时间为一天。手动发布前，请对照构建日志核实提交、版本和 SHA-256。该工作流不会自动发布版本。
 
 ## 启用前
 
-1. 完成[分发审核](../licensing/README.zh-CN.md)，检查平台标识、并存安装、重新启动、登录冲突、同版本升级、卸载以及原应用数据完整性。禁止私有覆盖层。
+1. 完成[分发审核](../licensing/README.zh-CN.md)。在 Windows 上覆盖升级原版，确认已安装应用中只有一个 Diehao 条目并能打开原有账号。其他平台需验证独立安装和数据隔离。在设备上检查重新启动、登录冲突、同版本升级和卸载。禁止私有覆盖层。
 2. 保护 main 和标签，检查旧分支和历史工作流。由管理员启用并记录不可变发布，工作流不需要管理权限。
 3. 将下列四个密钥仅存入限制 main 的 fork-signing 环境。将证书及审核文件的 SHA-256 小写摘要分别写入同名变量列表中的两个摘要变量。中间构建产物视为公开，保留一天。
 4. 单独批准后才将 FORK_RELEASES_ENABLED 设为 true。缺少任何必要输入时停止。
