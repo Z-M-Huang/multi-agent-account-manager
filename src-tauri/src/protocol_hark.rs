@@ -1502,6 +1502,7 @@ async fn poll_hark_reply(
               client, proxy_url, cookie_header, &media_items, originals_only,
             ).await;
             return ProtocolOutcome::Ok(ProtocolReply {
+              request_node_id: None,
               text,
               media,
               thread_url: Some(format!("https://app.hark.com/chat/{cid}")),

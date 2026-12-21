@@ -105,23 +105,23 @@ test('merge, squash, rebase and docs-only history including queue recovery',t=>{
     const late=allocate(chain,rebased,3,[])
     const one=allocate(chain,merged,1,[])
     const two=allocate(chain,squash,2,[])
-    assert.equal(one.tag,'fork-v0.10.0-rc.1')
+    assert.equal(one.tag,'fork-v1.0.0-rc.1')
     assert.equal(two.build,10003)
-    assert.equal(late.tag,'fork-v0.10.0-rc.5')
+    assert.equal(late.tag,'fork-v1.0.0-rc.5')
     const records=[late,two,one].map(r=>({...r,kind:'rc',verified:true,completed:true}))
     assert(allocate(chain,squash,2,records).duplicate)
     assert.throws(()=>allocate(chain,squash,1,records))
     assert.equal(promote(records,late.tag).build,10006)
     assert.throws(()=>promote(records,one.tag))
-    assert.throws(()=>promote(records,'fork-v0.10.0-rc.7'))
-    const stable={...two,kind:'stable',tag:'fork-v0.10.0',candidate:two.tag}
-    assert.equal(allocate(chain,rebased,3,[stable]).version,'0.10.1')
+    assert.throws(()=>promote(records,'fork-v1.0.0-rc.7'))
+    const stable={...two,kind:'stable',tag:'fork-v1.0.0',candidate:two.tag}
+    assert.equal(allocate(chain,rebased,3,[stable]).version,'1.0.1')
     assert.throws(()=>promote([records[2],stable],one.tag))
-    assert.throws(()=>startLine(records,'0.10.0',rebased))
-    assert.equal(startLine(records,'0.11.0',rebased),'fork-line-v0.11.0')
-    const marker={source:direct,kind:'line',version:'0.11.0'}
+    assert.throws(()=>startLine(records,'1.0.0',rebased))
+    assert.equal(startLine(records,'1.1.0',rebased),'fork-line-v1.1.0')
+    const marker={source:direct,kind:'line',version:'1.1.0'}
     assert.throws(()=>promote([...records,marker],late.tag))
-    assert.equal(allocate(chain,rebased,3,[marker]).tag,'fork-v0.11.0-rc.1')
+    assert.equal(allocate(chain,rebased,3,[marker]).tag,'fork-v1.1.0-rc.1')
     assert.equal(g('rev-parse','HEAD'),rebased)
   } finally {process.chdir(cwd)}
   g('restore','--source=HEAD','--staged','--worktree','README.md')
@@ -185,9 +185,15 @@ test('build stamps and stale Android project rejection',t=>{
     copyFileSync(path,dir+'/'+path)
   }
   for(const path of ['package.json','package-lock.json','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/tauri.conf.json','src-tauri/tauri.desktop.conf.json','scripts/sync-android-resources.mjs','LICENSE',...readdirSync('docs/licensing').map(x=>'docs/licensing/'+x)]) copy(path)
-  const env={...process.env,VERSION:'0.10.0',DIEHAO_BUILD:'10001',PRODUCTION:'false'}
+  const env={...process.env,VERSION:'1.0.0',DIEHAO_BUILD:'10001',PRODUCTION:'false'}
   execFileSync(process.execPath,[resolve('scripts/release/stamp.mjs')],{cwd:dir,env})
   const cfg=JSON.parse(read(dir+'/src-tauri/tauri.conf.json'))
+  assert.equal(cfg.version,'1.0.0')
+  assert.equal(JSON.parse(read(dir+'/package.json')).version,cfg.version)
+  assert.equal(JSON.parse(read(dir+'/package-lock.json')).packages[''].version,cfg.version)
+  for(const file of ['Cargo.toml','Cargo.lock']) {
+    assert.match(read(dir+'/src-tauri/'+file),/name = "multi-agent-account-manager"\r?\nversion = "1\.0\.0"/)
+  }
   assert.equal(cfg.identifier,id)
   assert.equal(cfg.bundle.android.versionCode,10001)
   assert.equal(cfg.bundle.iOS.bundleVersion,'1.0.1')
@@ -242,7 +248,7 @@ test('real admission, release and promotion over loopback with disposable histor
   const raw=JSON.stringify(approval(inv))+'\n'
   const source=commit(head,{'docs/licensing/clearance.json':raw})
   const marker='excluded-request-marker'
-  const tag='fork-v0.10.0-rc.5'
+  const tag='fork-v1.0.0-rc.5'
   const pr={number:7,merged:false,merge_commit_sha:source,body:marker,base:{repo:{full_name:repo},ref:'main'}}
   const releases=[], tags=[], blobs=new Map(), writes=[]
   const server=createServer(async(req,res)=>{
@@ -337,6 +343,9 @@ test('real admission, release and promotion over loopback with disposable histor
   assert.match(published,/planned .*SHA256SUMS/)
   assert.match(published,/observed .*SHA256SUMS/)
   const candidate=releases[0]
+  assert.equal(candidate.tag_name,tag)
+  assert.equal(candidate.prerelease,true)
+  assert.equal(candidate.make_latest,'false')
   const content=(r,name)=>blobs.get(r.assets.find(a=>a.name===name).id)
   authenticate(keys.candidate,content(candidate,'receipt.json'),content(candidate,'receipt.json.sig'),'candidate','receipt.json')
   const sums=content(candidate,'SHA256SUMS').toString().trim().split('\n')
@@ -347,7 +356,7 @@ test('real admission, release and promotion over loopback with disposable histor
     assert.deepEqual(content(candidate,name),readFileSync(out+'/'+name))
   }
   assert.match(await call('admit'),/release WARN .*duplicate/)
-  await call('stable',{RC:'fork-v0.10.0-rc.4'},true)
+  await call('stable',{RC:'fork-v1.0.0-rc.4'},true)
   rmSync(out,{recursive:true})
   mkdirSync(out)
   for(const key of ['',marker,secrets.candidate]) await call('stable',{UPDATE_SIGNING_KEY:key},true)
@@ -371,6 +380,10 @@ test('real admission, release and promotion over loopback with disposable histor
   const stable=await call('stable')
   assert(stable.includes('candidate='+tag+' pr=7 merge='+source+' build=10006 producer_run=42'))
   for(const a of candidate.assets) assert.deepEqual(content(releases[1],a.name),content(candidate,a.name))
+  assert.equal(releases[1].name,'v1.0.0')
+  assert.equal(releases[1].tag_name,'fork-v1.0.0')
+  assert.equal(releases[1].prerelease,false)
+  assert.equal(releases[1].make_latest,'true')
   const latest=content(releases[1],'latest.json')
   authenticate(keys.stable,latest,content(releases[1],'latest.json.sig'),'stable','latest.json')
   assert.equal(JSON.parse(latest).candidate,tag)

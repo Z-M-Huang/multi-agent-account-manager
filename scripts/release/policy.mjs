@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import {execFileSync} from 'node:child_process'
+import {execFileSync,spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {readFileSync, readdirSync, statSync} from 'node:fs'
 import semver from 'semver'
 
 export const repo = 'Z-M-Huang/multi-agent-account-manager'
 export const anchor = '905958de8cf912c2f9562014c703c93cf1cd481e'
-export const upstream = '118c4b7aa588ad9853645565b24e1abde49038c3'
+export const upstream = '9cd065a78c126c54e4e81cc088e701eed14d4734' // v0.9.6
+const firstVersion = '1.0.0'
 export const id = 'io.github.z-m-huang.diehao'
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 export const git = (...args) => execFileSync('git',args,{encoding:'utf8',maxBuffer:64*1024*1024}).trimEnd()
@@ -49,7 +50,7 @@ export function admit(pr,number,source,chain) {
 export function lineAt(chain,source,records) {
   const position=chain.indexOf(source)
   assert(position>0,'unknown merge')
-  let version='0.10.0', boundary=0
+  let version=firstVersion, boundary=0
   for(const r of records) {
     const i=chain.indexOf(r.source)
     assert(i>=0,'foreign tag')
@@ -74,7 +75,7 @@ export function allocate(chain,source,pr,records) {
 }
 export function startLine(records,version,tip) {
   versionOf(version)
-  assert(semver.gt(version,'0.10.0') && records.every(r=>semver.gt(version,r.version) && !(r.kind==='line' && r.source===tip)),'higher unused line required')
+  assert(semver.gt(version,firstVersion) && records.every(r=>semver.gt(version,r.version) && !(r.kind==='line' && r.source===tip)),'higher unused line required')
   return 'fork-line-v'+version
 }
 export function promote(records,tag) {
@@ -90,6 +91,13 @@ export function promote(records,tag) {
 }
 export const stableTag=r=>'fork-v'+r.version
 export function inventory(base=upstream,tip='HEAD') {
+  // Squash merges omit the upstream parent. Fetch just the pinned comparison
+  // commit when absent, without importing tags or moving any checkout refs.
+  if(base===upstream && spawnSync('git',['cat-file','-e',base+'^{commit}'],{stdio:'ignore'}).status!==0) {
+    git('fetch','--no-tags','--no-write-fetch-head','--no-recurse-submodules',
+      'https://github.com/ldjx7/multi-agent-account-manager.git',base)
+    assert.equal(git('rev-parse','--verify',base+'^{commit}'),base)
+  }
   const changes=git('diff','--no-renames','--name-status',base,tip).split('\n').filter(Boolean)
   const files={}
   for(const row of changes) {

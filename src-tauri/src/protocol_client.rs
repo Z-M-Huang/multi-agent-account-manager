@@ -42,6 +42,7 @@ pub enum ProtocolOutcome<T> {
 
 #[derive(Debug, Clone)]
 pub struct ProtocolReply {
+  pub request_node_id: Option<String>,
   pub text: String,
   pub media: Vec<GroupMediaAttachment>,
   pub thread_url: Option<String>,

@@ -885,6 +885,7 @@ impl SessionManager {
       let _ = crate::desktop_tools::take_group_followup_attachments(&m.id);
     }
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     if is_group_view {
       Self::set_group_window_title(app, next_title.as_deref());
@@ -1415,6 +1416,7 @@ impl SessionManager {
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     Ok(snap)
   }
@@ -1463,6 +1465,7 @@ impl SessionManager {
       }
     }
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     locked
       .group_context_synced
@@ -3305,8 +3308,31 @@ impl SessionManager {
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
   ) -> bool {
+    self.update_group_message_approval_state_guarded(
+      app, group_id, msg_id, status, content_opt, error_opt, pending_approval, persist, None,
+    ).await
+  }
+
+  pub(super) async fn update_group_message_approval_state_guarded(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content_opt: Option<String>,
+    error_opt: Option<Option<String>>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    watcher: Option<&super::media_cache::MuseWatcher<'_>>,
+  ) -> bool {
     let (snap_opt, notify_info) = {
       let mut locked = self.inner.lock().await;
+      let _owner = if let Some(watcher) = watcher {
+        let Some(owner) = watcher.claim(&self.group_muse_watchers) else { return false };
+        Some(owner)
+      } else {
+        None
+      };
       let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id) else {
         return false;
       };

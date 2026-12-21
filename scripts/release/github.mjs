@@ -149,14 +149,16 @@ function cleared(source) {
 }
 async function writeRelease(candidate,stable,files,draft,notes,recheck) {
   const tag=stable?stableTag(candidate):candidate.tag
+  const name=stable?'v'+candidate.version:tag
   if(draft) {
+    assert.equal(draft.name,name,'draft title changed')
     assert(draft.tag_name===tag && draft.target_commitish===candidate.source && draft.prerelease===!stable,'draft conflict')
     assert.equal(draft.body,notes,'draft notes changed')
     assert(draft.assets.length>0,'missing original proof')
   }
   const expected=filesIn(files).sort((a,b)=>Number(b.filename==='receipt.json')-Number(a.filename==='receipt.json'))
   for(const f of expected) log('planned',tag,f.filename,f.size,f.sha256)
-  const rel=draft??await request('/releases','POST',{tag_name:tag,target_commitish:candidate.source,name:tag,
+  const rel=draft??await request('/releases','POST',{tag_name:tag,target_commitish:candidate.source,name,
     draft:true,prerelease:!stable,body:notes,make_latest:'false'})
   log('draft',rel.id,tag,candidate.source)
   verifySet(rel.assets.map(metadata),expected,true)
@@ -165,13 +167,13 @@ async function writeRelease(candidate,stable,files,draft,notes,recheck) {
     assert.equal(digest(await readAsset(asset)),f.sha256,'readback '+f.filename)
   }
   const observed=await request('/releases/'+rel.id)
-  assert(observed.draft && observed.tag_name===tag && observed.target_commitish===candidate.source)
+  assert(observed.draft && observed.name===name && observed.tag_name===tag && observed.target_commitish===candidate.source)
   for(const a of observed.assets) log('observed',rel.id,tag,a.name,a.size,a.digest)
   verifySet(observed.assets.map(metadata),expected)
   await recheck(rel.id)
   const result=await request('/releases/'+rel.id,'PATCH',{draft:false,prerelease:!stable,make_latest:stable?'true':'false'})
   const final=await request('/releases/'+result.id)
-  assert(final.immutable && !final.draft && final.prerelease===!stable,'reconcile immutable state')
+  assert(final.name===name && final.immutable && !final.draft && final.prerelease===!stable,'reconcile immutable state')
   assert.equal((await request('/git/ref/tags/'+tag)).object.sha,candidate.source)
   verifySet(final.assets.map(metadata),expected)
   if(stable) assert.equal((await request('/releases/latest')).id,result.id,'reconcile Latest')

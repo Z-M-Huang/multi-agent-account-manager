@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::platform::{new_reqwest_client_builder, ImportedCookieSpec};
 use crate::protocol_client::{
   build_protocol_http_client, classify_media_kind, extract_markdown_media, ProtocolOutcome,
@@ -1604,6 +1605,7 @@ pub async fn send_and_stream_reply_in_channel(
   };
 
   ProtocolOutcome::Ok(ProtocolReply {
+    request_node_id: None,
     text: final_text,
     media: collected_media,
     thread_url,

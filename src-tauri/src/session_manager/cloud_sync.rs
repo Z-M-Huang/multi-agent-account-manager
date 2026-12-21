@@ -1,5 +1,83 @@
 // Modified by Z-M-Huang for the independent Diehao fork.
 use super::*;
+use crate::self_hosted_sync::EventPull;
+use crate::storage::WebDavConfig;
+
+// Check both when a queued request starts and when its response takes the
+// store lock. A cursor or timestamp change alone does not change the account.
+fn accepts_events(source: &WebDavConfig, cfg: &WebDavConfig, mode: EventPull, conflicts: bool) -> bool {
+  cfg.provider == CloudSyncProvider::SelfHosted
+    && source.provider == cfg.provider
+    && source.url == cfg.url
+    && source.username == cfg.username
+    && source.auth_token == cfg.auth_token
+    && source.sync_device_id == cfg.sync_device_id
+    && source.sync_passphrase == cfg.sync_passphrase
+    && !cfg.url.trim().is_empty()
+    && !cfg.auth_token.trim().is_empty()
+    && cfg.sync_passphrase.trim().chars().count() >= 4
+    && match mode {
+      EventPull::Manual => true,
+      EventPull::Resume => !conflicts && cfg.auto_sync_enabled && (cfg.auto_pull_on_resume || cfg.sync_realtime_enabled),
+      EventPull::Realtime => !conflicts && cfg.auto_sync_enabled && cfg.sync_realtime_enabled,
+    }
+}
+
+#[tokio::test]
+async fn delayed_sync_events_respect_account_and_preferences() {
+  let source = WebDavConfig {
+    provider: CloudSyncProvider::SelfHosted,
+    url: "https://sync.example.test".into(),
+    auth_token: "fixture".into(),
+    sync_passphrase: "fixture".into(),
+    auto_sync_enabled: true,
+    auto_pull_on_resume: true,
+    sync_realtime_enabled: true,
+    ..Default::default()
+  };
+  for mode in [EventPull::Resume, EventPull::Realtime] {
+    assert!(accepts_events(&source, &source, mode, false));
+    let (send, response) = tokio::sync::oneshot::channel();
+    let mut current = source.clone();
+    current.auto_sync_enabled = false;
+    send.send(42u64).unwrap();
+    let seq = response.await.unwrap();
+    if accepts_events(&source, &current, mode, false) {
+      current.sync_events_cursor = seq;
+    }
+    assert_eq!(current.sync_events_cursor, 0);
+    assert!(accepts_events(&current, &current, EventPull::Manual, false));
+    current.auto_sync_enabled = true;
+    assert!(!accepts_events(&source, &current, mode, true));
+    current.url = "https://other.example.test".into();
+    assert!(!accepts_events(&source, &current, mode, false));
+  }
+  let mut current = source.clone();
+  current.sync_realtime_enabled = false;
+  assert!(!accepts_events(&source, &current, EventPull::Realtime, false));
+  assert!(accepts_events(&source, &current, EventPull::Resume, false));
+  current.auto_pull_on_resume = false;
+  assert!(!accepts_events(&source, &current, EventPull::Resume, false));
+}
+
+// HTTP catch-up and live delivery can overlap while a page is being decoded.
+// Use the committed cursor at mutation time, not the cursor sent with the request.
+fn pending_events<T>(mut events: Vec<(u64, T)>, cursor: u64) -> Vec<(u64, T)> {
+  events.retain(|(seq, _)| *seq > cursor);
+  events.sort_by_key(|(seq, _)| *seq);
+  events.dedup_by_key(|(seq, _)| *seq);
+  events
+}
+
+#[test]
+fn stale_catchup_cannot_replay_an_upsert_after_a_live_deletion() {
+  let delayed = vec![(11, "upsert")];
+  let live = pending_events(vec![(11, "upsert"), (12, "delete")], 10);
+  let committed = live.last().unwrap().0;
+  assert!(pending_events(delayed, committed).is_empty());
+  let overlap = vec![(14, "later"), (11, "upsert"), (13, "new"), (12, "delete"), (13, "new")];
+  assert_eq!(pending_events(overlap, committed), [(13, "new"), (14, "later")]);
+}
 
 impl SessionManager {
   #[allow(dead_code)]
@@ -2429,6 +2507,37 @@ impl SessionManager {
     cooldown_ms: u64,
   ) {
     let now = now_ms();
+    let prev_ev = self.last_events_resume_pull_ms.load(Ordering::SeqCst);
+    let should_pull_events = now.saturating_sub(prev_ev) >= 3_000
+      && self
+        .last_events_resume_pull_ms
+        .compare_exchange(prev_ev, now, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if should_pull_events {
+      let mgr = Arc::clone(self);
+      let app_handle = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let source = {
+          let locked = mgr.inner.lock().await;
+          let cfg = &locked.store.settings.webdav;
+          if !accepts_events(cfg, cfg, EventPull::Resume, !locked.conflicts.is_empty()) {
+            return;
+          }
+          cfg.clone()
+        };
+        let _ = mgr.pull_events_for(&app_handle, &source, EventPull::Resume).await;
+        // The pull can outlive a sign-out, a settings change or a new conflict.
+        let locked = mgr.inner.lock().await;
+        let cfg = &locked.store.settings.webdav;
+        let rt_status = mgr.self_hosted_rt.status();
+        if accepts_events(&source, cfg, EventPull::Realtime, !locked.conflicts.is_empty())
+          && !rt_status.connected && !rt_status.connecting
+        {
+          mgr.self_hosted_rt.sync_with_config(Arc::clone(&mgr), app_handle, cfg.clone());
+        }
+      });
+    }
+
     let prev = self.last_resume_pull_ms.load(Ordering::SeqCst);
     if now > prev && now - prev < cooldown_ms {
       return;
@@ -3062,24 +3171,28 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
     envelopes: Vec<crate::self_hosted_sync::SelfHostedEventEnvelope>,
+    source: &WebDavConfig,
+    mode: EventPull,
+    latest_seq: u64,
   ) -> Result<usize, String> {
-    if envelopes.is_empty() {
-      return Ok(0);
-    }
-    let (passphrase, local_device_id, sync_url) = {
+    {
       let locked = self.inner.lock().await;
-      let w = &locked.store.settings.webdav;
-      if w.provider != CloudSyncProvider::SelfHosted || w.sync_passphrase.trim().chars().count() < 4
-      {
-        return Err("尚未配置自建同步加密口令".to_string());
+      if !accepts_events(source, &locked.store.settings.webdav, mode, !locked.conflicts.is_empty()) {
+        return Ok(0);
       }
-      (w.sync_passphrase.clone(), w.sync_device_id.clone(), w.url.clone())
-    };
+      if envelopes.is_empty() {
+        self.self_hosted_rt.advance_seq(latest_seq);
+        return Ok(0);
+      }
+    }
+    let (passphrase, local_device_id, sync_url) = (
+      source.sync_passphrase.clone(), source.sync_device_id.clone(), source.url.clone(),
+    );
     let remote_ctrl_allowed = crate::extensions::is_remote_control_sync_allowed(&sync_url);
 
     let mut max_seq = 0u64;
     let mut non_local_count = 0usize;
-    let mut decoded: Vec<crate::self_hosted_sync::SyncEventPayload> = Vec::new();
+    let mut decoded = Vec::new();
     let mut first_decrypt_err: Option<String> = None;
 
     for env in envelopes {
@@ -3093,7 +3206,7 @@ impl SessionManager {
           if !env.kind.trim().eq_ignore_ascii_case(payload.expected_kind()) {
             continue;
           }
-          decoded.push(payload);
+          decoded.push((env.seq, payload));
         }
         Err(err) => {
           if first_decrypt_err.is_none() {
@@ -3109,7 +3222,7 @@ impl SessionManager {
       }
     }
 
-    let has_remote_event = decoded.iter().any(|ev| {
+    let has_remote_event = decoded.iter().any(|(_, ev)| {
       matches!(
         ev,
         crate::self_hosted_sync::SyncEventPayload::RemoteHostPresence { .. }
@@ -3136,7 +3249,7 @@ impl SessionManager {
       assistant_msg_id: String,
     }
 
-    let applied_count = decoded.len();
+    let applied_count;
     let mut pending_dispatches: Vec<PendingRemoteDirectDispatch> = Vec::new();
     let mut pending_approvals: Vec<(String, String)> = Vec::new();
     let mut pending_cancels: Vec<(AccountKey, String)> = Vec::new();
@@ -3145,9 +3258,14 @@ impl SessionManager {
     let mut immediate_tool_rejects: Vec<(String, String, String)> = Vec::new();
     let snap_opt = {
       let mut locked = self.inner.lock().await;
+      if !accepts_events(source, &locked.store.settings.webdav, mode, !locked.conflicts.is_empty()) {
+        return Ok(0);
+      }
       let mut changed = false;
 
-      for event in decoded {
+      let pending = pending_events(decoded, locked.store.settings.webdav.sync_events_cursor);
+      applied_count = pending.len();
+      for (_, event) in pending {
         match event {
           crate::self_hosted_sync::SyncEventPayload::GroupUpsert { mut group } => {
             if group.id.trim().is_empty() || group.name.trim().is_empty() {
@@ -3794,9 +3912,7 @@ impl SessionManager {
           return Err(error);
         }
       }
-      if max_seq > 0 {
-        self.self_hosted_rt.advance_seq(max_seq);
-      }
+      self.self_hosted_rt.advance_seq(latest_seq.max(max_seq));
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       if changed {
         Some(Self::snapshot_from_locked(&locked))
@@ -3896,30 +4012,30 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
   ) -> Result<usize, String> {
+    let source = self.inner.lock().await.store.settings.webdav.clone();
+    self.pull_events_for(app, &source, EventPull::Manual).await
+  }
+
+  pub(crate) async fn pull_events_for(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    source: &WebDavConfig,
+    mode: EventPull,
+  ) -> Result<usize, String> {
+    let _sync_guard = self.webdav_sync_lock.lock().await;
     let mut total_applied = 0usize;
     for _ in 0..20 {
-      let (url, token, cursor) = {
+      let cursor = {
         let locked = self.inner.lock().await;
         let w = &locked.store.settings.webdav;
-        if w.provider != CloudSyncProvider::SelfHosted
-          || w.url.trim().is_empty()
-          || w.auth_token.trim().is_empty()
-          || w.sync_passphrase.trim().chars().count() < 4
-        {
-          return Ok(total_applied);
+        if !accepts_events(source, w, mode, !locked.conflicts.is_empty()) {
+          break;
         }
-        (w.url.clone(), w.auth_token.clone(), w.sync_events_cursor)
+        w.sync_events_cursor
       };
-
-      let page =
-        crate::self_hosted_sync::pull_events(app, &url, &token, cursor, 200).await?;
-      self.self_hosted_rt.advance_seq(page.latest_seq);
-      if page.events.is_empty() {
-        break;
-      }
+      let page = crate::self_hosted_sync::pull_events(app, &source.url, &source.auth_token, cursor, 200).await?;
       let next_cursor = page.events.iter().map(|e| e.seq).max().unwrap_or(cursor);
-      let applied = self.apply_self_hosted_sync_events(app, page.events).await?;
-      total_applied += applied;
+      total_applied += self.apply_self_hosted_sync_events(app, page.events, source, mode, page.latest_seq).await?;
       if !page.has_more || next_cursor <= cursor {
         break;
       }
@@ -4109,6 +4225,7 @@ impl SessionManager {
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       Self::snapshot_from_locked(&locked)
     };
+    crate::welfare::invalidate_all_welfare_caches().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -4333,6 +4450,7 @@ impl SessionManager {
         .sync_with_config(Arc::clone(self), app.clone(), cfg);
     }
 
+    crate::welfare::invalidate_all_welfare_caches().await;
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
@@ -4443,7 +4561,66 @@ impl SessionManager {
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       Self::snapshot_from_locked(&locked)
     };
+    crate::welfare::invalidate_all_welfare_caches().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  async fn resolve_optional_welfare_server_and_token(&self) -> (Option<String>, Option<String>) {
+    let locked = self.inner.lock().await;
+    let acct = &locked.store.cloud_account;
+    if acct.is_logged_in() {
+      return (
+        Some(acct.server_url.clone()),
+        Some(acct.access_token.clone()),
+      );
+    }
+    let w = &locked.store.settings.webdav;
+    if w.provider == CloudSyncProvider::SelfHosted && !w.url.trim().is_empty() {
+      let tok = (!w.auth_token.trim().is_empty()).then(|| w.auth_token.clone());
+      return (Some(w.url.clone()), tok);
+    }
+    (None, None)
+  }
+
+  pub async fn get_sponsors(&self, force: bool) -> crate::welfare::SponsorsPayload {
+    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
+    crate::welfare::fetch_sponsors(fallback_url.as_deref(), token.as_deref(), force).await
+  }
+
+  pub async fn get_current_lottery(&self, force: bool) -> crate::welfare::LotteryCurrentPayload {
+    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
+    crate::welfare::fetch_current_lottery(fallback_url.as_deref(), token.as_deref(), force).await
+  }
+
+  pub async fn get_my_wins(&self) -> crate::welfare::MyWinsPayload {
+    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
+    crate::welfare::fetch_my_wins(fallback_url.as_deref(), token.as_deref()).await
+  }
+
+  pub async fn claim_lottery_win(
+    &self,
+    win_id: String,
+  ) -> Result<crate::welfare::LotteryWinItem, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::claim_lottery_win(&url, &token, &win_id).await
+  }
+
+  pub async fn join_lottery(
+    &self,
+    round_id: Option<String>,
+  ) -> Result<crate::welfare::LotteryJoinResult, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::join_lottery(&url, &token, round_id).await
+  }
+
+  pub async fn send_account_email_code(&self, email: String) -> Result<String, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::send_account_email_code(&url, &token, &email).await
+  }
+
+  pub async fn bind_account_email(&self, email: String, code: String) -> Result<String, String> {
+    let (url, token, _) = self.resolve_logged_account_credentials().await?;
+    crate::welfare::bind_account_email(&url, &token, &email, &code).await
   }
 }
