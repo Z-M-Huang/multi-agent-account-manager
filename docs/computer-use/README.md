@@ -7,7 +7,7 @@ Start with confirmation for every step. Review access to the screen, clipboard a
 1. **Built-in Brain (Sidebar → Brain / Mobile Me → Local Brain)**:
    - Configure a primary OpenAI-compatible model (presets: **Magpie Local / OpenAI / OpenRouter / Gemini-compatible / DeepSeek / Ollama Local**), auto-fetch model lists, and enable **Vision** for screen understanding.
    - Mobile keeps its own local Brain config without overriding desktop; tap an online **`💻` Desktop Agent** in the mobile chat list to remotely control your computer.
-2. **Local Computer Use (Brain → Computer Control)**:
+2. **Local Computer Use (Settings → Desktop Control)**:
    - Once **Allow AI assistants to control this computer** is enabled, **Muse / Hark / Cue as well as the Built-in Brain** can invoke 10 desktop tools (`desktop_ui_tree`, `desktop_screenshot`, `desktop_mouse`, `desktop_keyboard`, `desktop_clipboard`, `desktop_open`, `desktop_file`, `desktop_shell`, `desktop_browser`, `desktop_send_file`).
    - Choose among 3 approval modes (**Auto GUI + confirm Shell/file writes**, **Confirm every step**, or **Auto all with app blocklist**), configure a foreground app blocklist & max steps (`0` = unlimited), check macOS Screen Recording / Accessibility permissions, and abort anytime with **`Cmd/Ctrl+Shift+Esc`**.
 3. **Encrypted Remote Computer Control**:

@@ -1506,6 +1506,7 @@ pub mod desktop_browser_login {
       .unwrap_or(false)
   }
 
+  #[cfg_attr(windows, allow(dead_code))]
   fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {

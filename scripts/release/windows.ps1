@@ -25,6 +25,33 @@ function Invoke-Setup($path,$arguments,$expected) {
   Write-Host "release Windows setup expected=$expected actual=$($proc.ExitCode)"
   if ($proc.ExitCode -ne $expected) { throw "Setup returned $($proc.ExitCode), expected $expected" }
 }
+function Test-Upgrade($from) {
+  $log = "$env:APPDATA\com.ldjx.accountmanager\diagnostics.log"
+  if (Test-Path $log) { Move-Item $log "$root\$from.log" }
+  Invoke-Setup $installer '/P' 0
+  $entry = Get-ItemProperty -LiteralPath $registration
+  if ($entry.DisplayName -ne 'Diehao' -or $entry.Publisher -ne 'Z-M-Huang' -or
+      $entry.DisplayVersion -ne $env:VERSION -or $entry.InstallLocation -ne ('"' + $app + '"') -or
+      (Get-Item $product).GetValue('') -ne $app -or (Test-Path "$uninstall\Diehao") -or
+      (Test-Path "$uninstall\Diehao Fork")) { throw 'Expected one upgraded Windows installation' }
+  if ((Get-FileHash $binary).Hash -eq $original) { throw "Executable from $from was not replaced" }
+  # The callback entry point loads the packaged identity and exits without opening a webview.
+  Invoke-Setup $binary '--cue-callback cuedev://login' 0
+  if (!(Select-String -LiteralPath $log -SimpleMatch 'stage=callback id=com.ldjx.accountmanager root=app_data' -Quiet) -or
+      (Test-Path "$env:APPDATA\io.github.z-m-huang.diehao\diagnostics.log")) {
+    throw 'Installed app did not use the original profile'
+  }
+  $shell = New-Object -ComObject WScript.Shell
+  foreach ($folder in $folders) {
+    if ((Test-Path "$folder\叠号.lnk") -or $shell.CreateShortcut("$folder\Diehao.lnk").TargetPath -ne $binary) {
+      throw 'Expected one Diehao shortcut pointing to the upgraded executable'
+    }
+  }
+  foreach ($dir in $data) {
+    if ((Get-Content "$dir\sentinel") -ne 'original') { throw 'Upgrade changed user data' }
+  }
+  Write-Host "release Windows verified upgrade from=$from to=$env:VERSION"
+}
 try {
   New-Item -ItemType Directory -Path $root,$foreign | Out-Null
   New-Item -ItemType Directory -Path $data | Out-Null
@@ -49,26 +76,7 @@ try {
   Set-ItemProperty -LiteralPath $registration -Name Publisher -Value ldjx
   Invoke-Setup $installer "/S /D=$foreign" 32
   if ((Get-FileHash $binary).Hash -ne $original) { throw 'Changed unverified installation' }
-  Invoke-Setup $installer '/P' 0
-  $entry = Get-ItemProperty -LiteralPath $registration
-  if ($entry.DisplayName -ne 'Diehao' -or $entry.Publisher -ne 'Z-M-Huang' -or
-      $entry.DisplayVersion -ne $env:VERSION -or $entry.InstallLocation -ne ('"' + $app + '"') -or
-      (Get-Item $product).GetValue('') -ne $app -or (Test-Path "$uninstall\Diehao") -or
-      (Test-Path "$uninstall\Diehao Fork")) { throw 'Expected one upgraded Windows installation' }
-  if ((Get-FileHash $binary).Hash -eq $original) { throw 'Upstream executable was not replaced' }
-  # The callback entry point loads the packaged identity and exits without opening a webview.
-  Invoke-Setup $binary '--cue-callback cuedev://login' 0
-  $log = "$env:APPDATA\com.ldjx.accountmanager\diagnostics.log"
-  if (!(Select-String -LiteralPath $log -SimpleMatch 'stage=callback id=com.ldjx.accountmanager root=app_data' -Quiet) -or
-      (Test-Path "$env:APPDATA\io.github.z-m-huang.diehao\diagnostics.log")) {
-    throw 'Installed app did not use the original profile'
-  }
-  $shell = New-Object -ComObject WScript.Shell
-  foreach ($folder in $folders) {
-    if ((Test-Path "$folder\叠号.lnk") -or $shell.CreateShortcut("$folder\Diehao.lnk").TargetPath -ne $binary) {
-      throw 'Expected one Diehao shortcut pointing to the upgraded executable'
-    }
-  }
+  Test-Upgrade 'upstream-0.9.6'
   Invoke-Setup $installer '/S /UPDATE' 0
   # Passive same-version reinstall takes the uninstall-first branch, unlike /UPDATE.
   Set-ItemProperty -LiteralPath $registration -Name PreviousInstall -Value sentinel
@@ -86,6 +94,22 @@ try {
   Rename-Item "$app\stale.ini" .diehao-install.ini
   Invoke-Setup "$app\uninstall.exe" "/S _?=$app" 0
   if ((Test-Path $binary) -or (Test-Path $registration)) { throw 'Uninstall failed' }
+  # The ordinary PR dry run is stamped 1.0.0. Exercise this upgrade on the actual release build.
+  if ([version]$env:VERSION -gt [version]'1.0.1') {
+    $previous = "$root\previous.exe"
+    Invoke-WebRequest 'https://github.com/Z-M-Huang/multi-agent-account-manager/releases/download/v1.0.1/Diehao-1.0.1-51d4486-windows-x64-setup.exe' -OutFile $previous
+    if ((Get-FileHash $previous).Hash -ne 'c0574ae5b91ede76f57ae6fa51fea42478082e4876bc83932b586b4f16939d4b') {
+      throw 'Unexpected 1.0.1 installer digest'
+    }
+    $app = "$root\Previous Version\Diehao"
+    $binary = "$app\multi-agent-account-manager.exe"
+    Invoke-Setup $previous "/S /D=$app" 0
+    if ((Get-ItemProperty $registration).DisplayVersion -ne '1.0.1') { throw 'Expected installed 1.0.1' }
+    $original = (Get-FileHash $binary).Hash
+    Test-Upgrade 'fork-1.0.1'
+    Invoke-Setup "$app\uninstall.exe" "/S _?=$app" 0
+    if ((Test-Path $binary) -or (Test-Path $registration)) { throw 'Upgraded 1.0.1 uninstall failed' }
+  }
   Invoke-Setup $installer "/S /D=$root\clean" 0
   Invoke-Setup "$root\clean\uninstall.exe" "/S _?=$root\clean" 0
   if ((Get-Content "$foreign\multi-agent-account-manager.exe") -ne 'unrelated') { throw 'Changed unrelated file' }

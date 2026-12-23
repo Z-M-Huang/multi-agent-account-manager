@@ -2,7 +2,7 @@
   "name": "multi-agent-account-manager",
   "description": "Modified by Z-M-Huang for Diehao chat preference hashing.",
   "private": true,
-  "version": "0.9.6",
+  "version": "0.9.12",
   "homepage": "https://diehao.ldjx7.qzz.io",
   "type": "module",
   "scripts": {

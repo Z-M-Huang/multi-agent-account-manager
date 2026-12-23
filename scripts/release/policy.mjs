@@ -6,7 +6,7 @@ import semver from 'semver'
 
 export const repo = 'Z-M-Huang/multi-agent-account-manager'
 export const anchor = '905958de8cf912c2f9562014c703c93cf1cd481e'
-export const upstream = '9cd065a78c126c54e4e81cc088e701eed14d4734' // v0.9.6
+export const upstream = '7916c57466828f92646f5277b9dadc68bb9840b8' // v0.9.12
 const firstVersion = '1.0.0'
 export const id = 'io.github.z-m-huang.diehao'
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex')

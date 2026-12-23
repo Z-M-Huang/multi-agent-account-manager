@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       windows_version:
-        description: 'Retain the tested unsigned Windows installer for this version (e.g. 1.0.1). Leave blank for a dry run.'
+        description: 'Retain the tested unsigned Windows installer for this version (e.g. 1.0.2). Leave blank for a dry run.'
         type: string
         required: false
       source:
@@ -255,10 +255,12 @@ jobs:
                   'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
                   1,
               )
-          if "useLegacyPackaging = true" not in txt:
+          if "useLegacyPackaging" in txt:
+              txt = re.sub(r"useLegacyPackaging\s*=\s*true", "useLegacyPackaging = false", txt)
+          else:
               txt = txt.replace(
                   "    compileOptions {",
-                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {",
                   1,
               )
           p.write_text(txt, encoding="utf-8")
