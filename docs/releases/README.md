@@ -4,7 +4,7 @@
 
 Automated publishing is disabled. [Issue #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) tracks production Android signing and upgrade checks. Every PR merged to main, including documentation, triggers verification. Run Build installers manually on main for a dry run. Ordinary verification and dry runs upload nothing. The unsigned Android release APK cannot be installed. A disposable key signs only a copy. macOS uses ad hoc signing, Windows is unsigned and iOS requires self-signing. The browser companion ships separately.
 
-For a manual Windows release, run **Build installers** on `main` with `windows_version` set to the version (e.g. `1.0.1`) and `source` set to the full merge SHA. CI retains only the tested unsigned Windows installer for one day. Verify the commit, version and SHA-256 against the build log before publishing manually. This workflow does not publish a release.
+For a manual Windows release, run **Build installers** on `main` with `windows_version` set to the version (e.g. `1.0.2`) and `source` set to the full merge SHA. CI retains only the tested unsigned Windows installer for one day. Verify the commit, version and SHA-256 against the build log before publishing manually. This workflow does not publish a release.
 
 ## Before activation
 
@@ -25,7 +25,7 @@ FORK_CLEARANCE_SHA256
 
 ## Operate the channel
 
-Source checkouts track upstream 0.9.6. The first release build is stamped 1.0.0. GitHub displays v1.0.0 for tag `fork-v1.0.0`. The next patch is 1.0.1. Install the first stable build manually from [fork releases](https://github.com/Z-M-Huang/multi-agent-account-manager/releases) if your copy still checks upstream or lacks the two public keys. The upstream website continues to serve upstream downloads.
+Source checkouts track upstream 0.9.12. Manual Windows releases use tags such as `v1.0.2`. The automated channel uses separate tags such as `fork-v1.0.0` and displays v1.0.0. Install the first stable build manually from [fork releases](https://github.com/Z-M-Huang/multi-agent-account-manager/releases) if your copy still checks upstream or lacks the two public keys. The upstream website continues to serve upstream downloads.
 
 Build numbers are 10000 plus first-parent distance from 905958d. The RC suffix is distance from the preceding boundary minus one. Gaps are normal. Stable advances the patch. A maintainer can choose a higher release_base on main with start-prerelease.yml. In release.yml enter source_rc such as fork-v1.0.0-rc.2. Only the newest verified build on the active line can advance. Promotion reuses its files. The updater reads only this fork’s stable channel.
 

@@ -6,7 +6,7 @@ Copyright 2026 ldjx7. Z-M-Huang adapted the [Diehao](https://github.com/ldjx7/mu
 
 ## File inventory
 
-Compare release sources with upstream v0.9.6 (`9cd065a78c126c54e4e81cc088e701eed14d4734`). When a squash checkout lacks that commit, the inventory command fetches the pinned object from upstream without tags. The application never uses that fetch for updates.
+Compare release sources with upstream v0.9.12 (`7916c57466828f92646f5277b9dadc68bb9840b8`). When a squash checkout lacks that commit, the inventory command fetches the pinned object from upstream without tags. The application never uses that fetch for updates.
 
 Historical baseline 118c4b7 (v0.9.5) has no NOTICE. At 905958d there were four additions and these 23 modifications. Source, scripts and Cargo files carry header notices. Capability JSON uses description and the Tauri config uses bundle.longDescription. Adapted pages credit the original author in the text. Sixteen historical files receive only notices. Review every addition, modification, deletion, generated file and stamped copy again for distribution. Include any later upstream NOTICE.
 

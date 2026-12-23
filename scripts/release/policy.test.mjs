@@ -185,7 +185,7 @@ test('partial draft only admits exact original bytes, retry and corrupt files',t
   assert.throws(()=>verifySet(damaged,plan,true))
   assert.deepEqual(filesIn(dir),damaged)
 })
-for(const version of ['1.0.0','1.0.1']) test(`build stamps ${version} and stale Android project rejection`,t=>{
+for(const version of ['1.0.0','1.0.1','1.0.2']) test(`build stamps ${version} and stale Android project rejection`,t=>{
   assert.equal(apple(10001),'1.0.1')
   assert.throws(()=>apple(100000000))
   assert.throws(()=>versionOf('v1.0.0'))

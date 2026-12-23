@@ -1,7 +1,7 @@
 # Modified by Z-M-Huang for the independent Diehao fork.
 [package]
 name = "multi-agent-account-manager"
-version = "0.9.6"
+version = "0.9.12"
 edition = "2021"
 rust-version = "1.85"
 homepage = "https://diehao.ldjx7.qzz.io"

@@ -279,7 +279,9 @@ async fn upstream_token_adds_media_to_desktop_tools_without_a_gateway() {
   let reply = f.rpc("tools/list", json!({})).await;
   let tools = reply["result"]["tools"].as_array().unwrap();
   let desktop = crate::mcp_bridge::desktop_tools_to_mcp_list();
-  assert_eq!(tools.len(), desktop.len() + 4);
+  let diehao = crate::mcp_bridge::diehao_tools_to_mcp_list();
+  assert_eq!(tools.len(), desktop.len() + 4 + diehao.len());
+  assert_eq!(tools[desktop.len() + 4..], diehao);
   assert_eq!(tools[..desktop.len()], desktop);
   let send = tools.iter().find(|t| t["name"] == "send_prompt").unwrap();
   assert_eq!(send["inputSchema"]["properties"]["model"]["enum"], json!(["hark", "muse"]));
@@ -332,7 +334,7 @@ async fn imported_gateway_cannot_grant_access_outside_the_visible_brain_selectio
   f.media.manager.inner.lock().await.store.accounts[1].auth_state = AuthState::Unknown;
   let list = f.rpc("tools/list", json!({})).await;
   let tools = list["result"]["tools"].as_array().unwrap();
-  assert_eq!(tools.len(), 14);
+  assert_eq!(tools.len(), 26);
   assert!(tools[10]["inputSchema"]["properties"]["model"].get("enum").is_none());
   let send = f.rpc("tools/call", json!({"name":"send_prompt","arguments":prompt("muse","video")})).await;
   assert_eq!(send["result"]["content"][0]["text"], "account_unavailable");
@@ -601,6 +603,12 @@ async fn one_mcp_token_preserves_desktop_approval_and_rejects_gateway_credential
   let old = f.client.post(format!("{}/media/mcp", f.base)).bearer_auth(&f.token).send().await.unwrap();
   assert_eq!(old.status(), 404);
   f.media.manager.inner.lock().await.store.settings.computer_use.enabled = false;
+  // Upstream account tools run independently of desktop automation permissions.
+  let accounts = f.rpc("tools/call", json!({"name":"diehao_list_accounts","arguments":{"provider_id":"hark"}})).await;
+  assert_eq!(accounts["result"]["isError"], false);
+  let data: Value = serde_json::from_str(accounts["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+  assert_eq!(data["count"], 1);
+  assert_eq!(data["accounts"][0]["provider_id"], "hark");
   let denied = f.rpc("tools/call", json!({"name":"desktop_screenshot","arguments":{}})).await;
   assert_eq!(denied["result"]["isError"], true);
   assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("尚未开启"));
@@ -611,7 +619,7 @@ async fn one_mcp_token_preserves_desktop_approval_and_rejects_gateway_credential
     locked.store.settings.computer_use.approval_mode = crate::storage::ComputerUseApprovalMode::AlwaysAsk;
   }
   let control = f.rpc("tools/list", json!({})).await;
-  assert_eq!(control["result"]["tools"].as_array().unwrap().len(), 14);
+  assert_eq!(control["result"]["tools"].as_array().unwrap().len(), 26);
   assert_eq!(f.client.get(&url).bearer_auth(&f.token).send().await.unwrap().status(), 200);
   let denied = f.rpc("tools/call", json!({"name":"desktop_mouse","arguments":{"action":"click"}})).await;
   assert_eq!(denied["result"]["isError"], true);
@@ -700,7 +708,7 @@ async fn shared_authority_and_idempotent_submission() {
   let f = Fixture::start().await;
   let list = f.rpc("tools/list", json!({})).await;
   let tools = list["result"]["tools"].as_array().unwrap();
-  assert_eq!(tools.len(), 14);
+  assert_eq!(tools.len(), 26);
   assert!(tools.iter().any(|t| t["name"] == "send_prompt"));
   let init = f.rpc("initialize", json!({"protocolVersion":"2025-06-18"})).await;
   assert_eq!(init["result"]["protocolVersion"], "2025-06-18");

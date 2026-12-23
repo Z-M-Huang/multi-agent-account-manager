@@ -24,6 +24,23 @@ if [[ "$1" == inspect ]]; then
   "$tools/zipalign" -P 16 4 "${apks[0]}" "$input"
   "$tools/zipalign" -c -P 16 4 "$input"
   unzip -tq "$input"
+  # Zip alignment and the load segment alignment of each ARM64 library are independent.
+  python3 - "$input" <<'PYTHON'
+import struct, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    libs = [i for i in apk.infolist() if i.filename.startswith("lib/arm64-v8a/") and i.filename.endswith(".so")]
+    if not libs:
+        raise SystemExit("Missing ARM64 libraries")
+    for info in libs:
+        data = apk.read(info)
+        offset, = struct.unpack_from("<Q", data, 32)
+        size, count = struct.unpack_from("<HH", data, 54)
+        headers = [struct.unpack_from("<IIQQQQQQ", data, offset + i * size) for i in range(count)]
+        aligns = [h[-1] for h in headers if h[0] == 1]
+        print(f"ELF {info.filename}: compress={info.compress_type} PT_LOAD aligns={aligns}")
+        if not aligns or min(aligns) < 16384:
+            raise SystemExit(f"16 KB alignment check failed for {info.filename}")
+PYTHON
   unzip -q "$input" 'assets/legal/*' -d "$scratch"
   diff -r src-tauri/legal "$scratch/assets/legal"
   badging=$("$tools/aapt" dump badging "$input")

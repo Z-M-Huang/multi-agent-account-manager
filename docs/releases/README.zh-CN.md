@@ -4,7 +4,7 @@
 
 当前未启用自动发布。[问题 #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) 跟踪 Android 正式签名及升级测试。每个合并到 main 的 PR（含文档）均触发验证。可在 main 手动运行 Build installers。常规验证和试运行均不上传文件，Android 无签名 APK 无法安装，临时密钥只签副本。macOS 使用临时本机签名，Windows 无签名，iOS 需自行签名。浏览器扩展单独打包。
 
-手动发布 Windows 版本时，在 `main` 上运行 **Build installers**，将 `windows_version` 设为版本号（如 `1.0.1`），将 `source` 设为完整的合并提交 SHA。CI 仅保留通过测试的未签名 Windows 安装程序，保留时间为一天。手动发布前，请对照构建日志核实提交、版本和 SHA-256。该工作流不会自动发布版本。
+手动发布 Windows 版本时，在 `main` 上运行 **Build installers**，将 `windows_version` 设为版本号（如 `1.0.2`），将 `source` 设为完整的合并提交 SHA。CI 仅保留通过测试的未签名 Windows 安装程序，保留时间为一天。手动发布前，请对照构建日志核实提交、版本和 SHA-256。该工作流不会自动发布版本。
 
 ## 启用前
 
@@ -25,7 +25,7 @@ FORK_CLEARANCE_SHA256
 
 ## 操作
 
-源码版本跟随上游 0.9.6，首个发行构建写入 1.0.0。GitHub 显示 v1.0.0，标签为 `fork-v1.0.0`。下一个补丁版本为 1.0.1。若旧版仍检查上游版本或缺少两个公钥，请从[本分支发布页](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)手动安装首个稳定版。上游网站仍提供上游版本。
+源码版本跟随上游 0.9.12。手动发布的 Windows 版本使用 `v1.0.2` 等标签。自动发布通道使用独立标签，例如 `fork-v1.0.0`，在 GitHub 显示为 v1.0.0。若旧版仍检查上游版本或缺少两个公钥，请从[本分支发布页](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)手动安装首个稳定版。上游网站仍提供上游版本。
 
 构建号为 10000 加从 905958d 开始的第一父提交距离。候选序号为距上个边界的距离减一。允许跳号。稳定版后补丁号增加。维护者可在 main 通过 start-prerelease.yml 的 release_base 选择更高版本。通过 release.yml 的 source_rc（如 fork-v1.0.0-rc.2）仅提升当前版本已验证的最新构建，复用原文件。更新程序只读取本分支的稳定版。
 
