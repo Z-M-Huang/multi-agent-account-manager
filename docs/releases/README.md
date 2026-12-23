@@ -25,7 +25,10 @@ FORK_CLEARANCE_SHA256
 
 ## Operate the channel
 
-Source checkouts track upstream 0.9.12. Manual Windows releases use tags such as `v1.0.2`. The automated channel uses separate tags such as `fork-v1.0.0` and displays v1.0.0. Install the first stable build manually from [fork releases](https://github.com/Z-M-Huang/multi-agent-account-manager/releases) if your copy still checks upstream or lacks the two public keys. The upstream website continues to serve upstream downloads.
+Source checkouts track upstream 0.9.12. The updater checks the latest published stable release in [this repository](https://github.com/Z-M-Huang/multi-agent-account-manager/releases). If your installed version reports `Wrong stable tag prefix` or still checks upstream, install a build containing this fix manually once.
+
+- For `v1.0.2` and other `vX.Y.Z` tags, every build compares the version numbers and reads the release notes and packages from GitHub. Use the workflow’s platform filename or a versioned name such as `Diehao-1.0.2-b745c87-windows-x64-setup.exe`. Without a matching package, the app links to the release page. Before installing, the app rechecks the selection. On Windows it verifies the downloaded size and SHA-256 against GitHub. This trusts the repository’s release publishers, who can replace both the installer and its digest, even when the app has signing keys configured.
+- The automated channel uses separate tags such as `fork-v1.0.0` and displays v1.0.0. It requires an immutable release and both signatures described below. A failed signature check stops the update.
 
 Build numbers are 10000 plus first-parent distance from 905958d. The RC suffix is distance from the preceding boundary minus one. Gaps are normal. Stable advances the patch. A maintainer can choose a higher release_base on main with start-prerelease.yml. In release.yml enter source_rc such as fork-v1.0.0-rc.2. Only the newest verified build on the active line can advance. Promotion reuses its files. The updater reads only this fork’s stable channel.
 
@@ -43,7 +46,7 @@ rg -F '[identity]' diehao-diag-*.txt | rg -F 'op=ID'
 
 ## Update signatures
 
-Before activation, provision two different Ed25519 key pairs offline. Commit only their public JWK `x` values (32 bytes, unpadded base64url) in `scripts/release/update-keys.json` under `candidate` and `stable`. Review the change and renew clearance. Empty pins allow verification builds but prevent publication and update offers.
+Before activation, provision two different Ed25519 key pairs offline. Commit only their public JWK `x` values (32 bytes, unpadded base64url) in `scripts/release/update-keys.json` under `candidate` and `stable`. Review the change and renew clearance. Empty pins allow verification builds but prevent automated publication and `fork-v` update offers.
 
 Keep each PKCS#8 PEM private key in its own protected GitHub environment restricted to main. Put `CANDIDATE_ED25519_PRIVATE_KEY` in `fork-candidate-signing` and `STABLE_ED25519_PRIVATE_KEY` in `fork-stable-signing`. Require maintainer approval for stable signing. Never expose these keys to PRs. Android signing remains separate.
 
