@@ -111,8 +111,11 @@ const TARGETS: [(&str, &str, &str, &str); 6] = [
 struct GithubRelease {
   tag_name: String,
   html_url: String,
+  body: Option<String>,
+  published_at: Option<String>,
   draft: bool,
   prerelease: bool,
+  #[serde(default)]
   immutable: bool,
   assets: Vec<GithubAsset>,
 }
@@ -122,7 +125,14 @@ struct GithubAsset {
   name: String,
   browser_download_url: String,
   size: u64,
+  #[serde(default, deserialize_with = "github_digest")]
   digest: String,
+}
+
+// GitHub can return null for unrelated files. asset() requires a valid
+// SHA-256 for every selected package and every file in a signed release.
+fn github_digest<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+  Ok(Option::<String>::deserialize(input)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -217,10 +227,63 @@ fn parse_metadata<T: serde::de::DeserializeOwned>(name: &str, raw: &str) -> Resu
 }
 
 impl GithubRelease {
+  fn published_here(&self) -> bool {
+    !self.draft && !self.prerelease
+      && self.html_url == format!("{RELEASES_PAGE_URL}/tag/{}", self.tag_name)
+  }
+
+  // Use the fork's package names for upstream's GitHub asset selection.
+  // Prefer the macOS app archive over the DMG, regardless of upload order.
+  fn github_asset(&self, platform: &str, version: &str) -> Result<Option<&GithubAsset>, String> {
+    let prefix = format!("Diehao-{version}-");
+    for (key, name, _, _) in TARGETS {
+      if key != platform && !(platform == "macos" && key == "dmg") {
+        continue;
+      }
+      let suffix = name.trim_start_matches("account-manager");
+      let mut matches = self.assets.iter().filter(|a| {
+        a.name == name || a.name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(suffix))
+          .is_some_and(|sha| (7..=40).contains(&sha.len()) && hex_id(sha, sha.len()))
+      });
+      if let Some(asset) = matches.next() {
+        if matches.next().is_some() {
+          return Err(format!("Ambiguous GitHub update package for {platform}"));
+        }
+        return self.asset(&asset.name).map(Some);
+      }
+    }
+    Ok(None)
+  }
+
+  // A vX.Y.Z tag uses GitHub's own release metadata on every build. Never
+  // fall back to it when validation of a signed fork-v release fails.
+  fn github_update(&self, platform: &str, current: &str) -> Result<Option<UpdateCheckResult>, String> {
+    let Some(version) = self.tag_name.strip_prefix('v') else {
+      return Ok(None);
+    };
+    let has_update = stable_version(version)? > stable_version(current)?;
+    if !self.published_here() {
+      return Err("Expected a published GitHub release from this fork".into());
+    }
+    let asset = self.github_asset(platform, version)?;
+    Ok(Some(UpdateCheckResult {
+      current_version: current.to_owned(),
+      latest_version: version.to_owned(),
+      has_update,
+      release_notes: self.body.clone().unwrap_or_default(),
+      pub_date: self.published_at.clone(),
+      download_url: asset.map(|a| a.browser_download_url.clone()),
+      sha256: asset.and_then(|a| extract_sha256_digest(Some(&a.digest))),
+      filename: asset.map(|a| a.name.clone()),
+      size: asset.map(|a| a.size),
+      release_page_url: self.html_url.clone(),
+    }))
+  }
+
   fn validate(&self) -> Result<&str, String> {
     let version = self.tag_name.strip_prefix("fork-v").ok_or("Wrong stable tag prefix")?;
     stable_version(version)?;
-    if self.draft || self.prerelease || !self.immutable || self.html_url != format!("{RELEASES_PAGE_URL}/tag/{}", self.tag_name) {
+    if !self.immutable || !self.published_here() {
       return Err("Stable release must be immutable, published and owned by this fork".into());
     }
     if self.assets.len() != TARGETS.len() + 8 {
@@ -468,6 +531,11 @@ async fn resolve_stable(app: &AppHandle, op: &uuid::Uuid) -> Result<UpdateCheckR
       download_url:None, sha256:None, filename:None, size:None, release_page_url:RELEASES_PAGE_URL.into(),
     });
   };
+  if let Some(update) = release.github_update(platform, &current)? {
+    log_update("INFO", op, &format!("channel=github tag={} platform={platform} offer={} package={}",
+      release.tag_name, update.has_update, update.filename.as_deref().unwrap_or("none")));
+    return Ok(update);
+  }
   release.validate()?;
   let api = &release;
   let fetch = |name: &'static str| async move {
@@ -1620,11 +1688,124 @@ mod tests {
 
   use serde_json::{json, Value};
 
+  const WINDOWS_SETUP: &str = "Diehao-1.0.2-b745c87-windows-x64-setup.exe";
+
+  fn github_response(tag: &str, names: &[&str]) -> Value {
+    let assets: Vec<_> = names.iter().map(|name| json!({
+      "name": name,
+      "browser_download_url": format!("{RELEASES_PAGE_URL}/download/{tag}/{name}"),
+      "size": 5, "digest": format!("sha256:{}", sha256(b"setup")),
+    })).collect();
+    json!({
+      "tag_name": tag, "html_url": format!("{RELEASES_PAGE_URL}/tag/{tag}"),
+      "draft": false, "prerelease": false, "immutable": false,
+      "body": "Windows release notes", "published_at": "2026-12-23T03:00:00Z", "assets": assets,
+    })
+  }
+
+  fn github_release(tag: &str, names: &[&str]) -> GithubRelease {
+    release_from_api(200, &github_response(tag, names).to_string()).unwrap().unwrap()
+  }
+
+  #[test]
+  fn github_update_requires_a_digest_only_for_the_selected_package() {
+    let mut response = github_response("v1.0.2", &[WINDOWS_SETUP, &format!("{WINDOWS_SETUP}.sha256")]);
+    response.as_object_mut().unwrap().remove("immutable");
+    response["assets"][1]["digest"] = Value::Null;
+    let check = |raw: &Value| release_from_api(200, &raw.to_string()).unwrap().unwrap()
+      .github_update("windows", "1.0.1");
+    assert_eq!(check(&response).unwrap().unwrap().filename.as_deref(), Some(WINDOWS_SETUP));
+    response["assets"][0]["digest"] = Value::Null;
+    assert!(check(&response).is_err());
+  }
+
+  #[test]
+  fn github_update_compares_versions_and_rechecks_the_installer() {
+    let mut release = github_release("v1.0.2", &[&format!("{WINDOWS_SETUP}.sha256"), WINDOWS_SETUP]);
+    let check = |release: &GithubRelease, current: &str| {
+      release.github_update("windows", current).unwrap().unwrap()
+    };
+    let offer = check(&release, "1.0.1");
+    assert!(offer.has_update);
+    assert_eq!(offer.current_version, "1.0.1");
+    assert_eq!(offer.latest_version, "1.0.2");
+    assert_eq!(offer.release_notes, "Windows release notes");
+    assert_eq!(offer.pub_date.as_deref(), Some("2026-12-23T03:00:00Z"));
+    assert_eq!(offer.release_page_url, format!("{RELEASES_PAGE_URL}/tag/v1.0.2"));
+    assert_eq!(offer.filename.as_deref(), Some(WINDOWS_SETUP));
+    assert_eq!(offer.download_url, Some(format!("{RELEASES_PAGE_URL}/download/v1.0.2/{WINDOWS_SETUP}")));
+    assert_eq!(offer.sha256, Some(sha256(b"setup")));
+    assert_eq!(offer.size, Some(5));
+    assert!(!check(&release, "1.0.2").has_update);
+    assert!(!check(&release, "1.0.10").has_update);
+    assert!(check(&github_release("v1.0.10", &[]), "1.0.9").has_update);
+
+    let req = InstallUpdateRequest { version: offer.latest_version, download_url: offer.download_url.unwrap(),
+      filename: offer.filename, sha256: offer.sha256 };
+    validate_selection(&req, &check(&release, "1.0.1")).unwrap();
+    assert!(validate_selection(&req, &check(&release, "1.0.2")).is_err());
+    release.assets[1].digest = format!("sha256:{}", sha256(b"other"));
+    assert!(validate_selection(&req, &check(&release, "1.0.1")).is_err());
+  }
+
+  #[test]
+  fn github_update_selects_only_matching_platform_packages() {
+    let dmg = "account-manager-macos-universal.dmg";
+    let app = "account-manager-macos-universal.app.tar.gz";
+    let release = github_release("v1.0.2", &[dmg, WINDOWS_SETUP, app]);
+    let check = |api: &GithubRelease, platform: &str| api.github_update(platform, "1.0.1").unwrap().unwrap();
+    assert_eq!(check(&release, "macos").filename.as_deref(), Some(app));
+    assert_eq!(check(&github_release("v1.0.2", &[dmg]), "macos").filename.as_deref(), Some(dmg));
+    for (platform, name, _, _) in TARGETS {
+      if matches!(platform, "windows" | "android" | "ios") {
+        assert_eq!(check(&github_release("v1.0.2", &[name]), platform).filename.as_deref(), Some(name));
+      }
+    }
+    for page_only in [
+      check(&release, "android"),
+      check(&github_release("v1.0.3", &[WINDOWS_SETUP, "other.exe"]), "windows"),
+    ] {
+      assert!(page_only.has_update);
+      assert!(page_only.release_page_url.starts_with(RELEASES_PAGE_URL));
+      assert!(page_only.download_url.is_none() && page_only.filename.is_none()
+        && page_only.sha256.is_none() && page_only.size.is_none());
+    }
+  }
+
+  #[test]
+  fn github_update_rejects_invalid_releases_and_assets() {
+    let rejected = |api: &GithubRelease| assert!(api.github_update("windows", "1.0.1").is_err());
+    for tag in ["v1.0.2-rc.1", "v1.0.2+build.2", "v01.0.2", "v1.0", "v"] {
+      rejected(&github_release(tag, &[WINDOWS_SETUP]));
+    }
+    rejected(&github_release("v1.0.2", &[WINDOWS_SETUP, "account-manager-windows-x64-setup.exe"]));
+    let release = || github_release("v1.0.2", &[WINDOWS_SETUP]);
+    let mut api = release();
+    api.draft = true;
+    rejected(&api);
+    api.draft = false;
+    api.prerelease = true;
+    rejected(&api);
+    api.prerelease = false;
+    api.html_url = api.html_url.replace("Z-M-Huang", "ldjx7");
+    rejected(&api);
+    let mut api = release();
+    api.assets[0].browser_download_url = api.assets[0].browser_download_url.replace("Z-M-Huang", "ldjx7");
+    rejected(&api);
+    let mut api = release();
+    api.assets[0].size = 0;
+    rejected(&api);
+    let mut api = release();
+    api.assets[0].digest.clear();
+    rejected(&api);
+  }
+
   fn fixture(change: impl FnOnce(&mut Value, &mut Value)) -> (GithubRelease, SignedMetadata, String) {
     let tag = "fork-v1.0.0";
     let page = format!("{RELEASES_PAGE_URL}/tag/{tag}");
     let mut release = GithubRelease {
       tag_name: tag.into(), html_url: page.clone(), draft: false, prerelease: false,
+      body: None, published_at: None,
       immutable: true, assets: vec![],
     };
     let mut add = |name: &str, body: &str| {
@@ -1688,6 +1869,7 @@ mod tests {
       "https://api.github.com/repos/Z-M-Huang/multi-agent-account-manager/releases/latest");
     let (mut api, docs, pins) = fixture(|_,_| {});
     let op = uuid::Uuid::new_v4();
+    assert!(api.github_update("windows", "0.9.6").unwrap().is_none());
     let check = |api: &GithubRelease| evaluate(api,&docs,&pins,"windows","0.9.6",0,&op);
     let offer = check(&api).unwrap();
     assert!(offer.has_update);

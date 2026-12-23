@@ -25,7 +25,10 @@ FORK_CLEARANCE_SHA256
 
 ## 操作
 
-源码版本跟随上游 0.9.12。手动发布的 Windows 版本使用 `v1.0.2` 等标签。自动发布通道使用独立标签，例如 `fork-v1.0.0`，在 GitHub 显示为 v1.0.0。若旧版仍检查上游版本或缺少两个公钥，请从[本分支发布页](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)手动安装首个稳定版。上游网站仍提供上游版本。
+源码版本跟随上游 0.9.12。更新程序只检查[本仓库](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)最新发布的稳定版。若当前版本提示 `Wrong stable tag prefix` 或仍检查上游版本，请先手动安装一次包含此修复的版本。
+
+- 对于 `v1.0.2` 等 `vX.Y.Z` 标签，所有构建均按数字比较版本号，并从 GitHub 读取发布说明和安装包信息。请使用工作流生成的平台文件名，或使用带版本号的文件名，如 `Diehao-1.0.2-b745c87-windows-x64-setup.exe`。没有匹配的安装包时，应用会提供发布页链接。安装前会重新检查所选版本和文件。Windows 客户端还会根据 GitHub 提供的文件大小和 SHA-256 校验下载内容。即使已配置签名公钥，此流程仍信任本仓库的发布者，发布者可以同时替换安装包及其摘要。
+- 自动发布通道使用独立标签，例如 `fork-v1.0.0`，在 GitHub 显示为 v1.0.0。此通道要求发布内容不可变，并验证下文所述的两种签名。签名验证失败时停止更新。
 
 构建号为 10000 加从 905958d 开始的第一父提交距离。候选序号为距上个边界的距离减一。允许跳号。稳定版后补丁号增加。维护者可在 main 通过 start-prerelease.yml 的 release_base 选择更高版本。通过 release.yml 的 source_rc（如 fork-v1.0.0-rc.2）仅提升当前版本已验证的最新构建，复用原文件。更新程序只读取本分支的稳定版。
 
@@ -43,7 +46,7 @@ rg -F '[identity]' diehao-diag-*.txt | rg -F 'op=ID'
 
 ## 更新签名
 
-启用前离线生成两对不同的 Ed25519 密钥。仅将公钥的 JWK `x` 值（32 字节，无填充 base64url）分别写入 `scripts/release/update-keys.json` 的 `candidate` 和 `stable`。审核变更并重新完成分发审核。公钥为空时仍可验证构建，但禁止发布和提示更新。
+启用前离线生成两对不同的 Ed25519 密钥。仅将公钥的 JWK `x` 值（32 字节，无填充 base64url）分别写入 `scripts/release/update-keys.json` 的 `candidate` 和 `stable`。审核变更并重新完成分发审核。公钥为空时仍可验证构建，但无法自动发布或提示 `fork-v` 更新。
 
 每个 PKCS#8 PEM 私钥分别存入仅允许 main 的受保护 GitHub 环境。在 `fork-candidate-signing` 中设置 `CANDIDATE_ED25519_PRIVATE_KEY`，在 `fork-stable-signing` 中设置 `STABLE_ED25519_PRIVATE_KEY`。稳定版签名须经维护者批准。禁止向 PR 提供私钥。Android 签名保持独立。
 

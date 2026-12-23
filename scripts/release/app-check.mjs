@@ -58,6 +58,36 @@ test('automatic checks throttle, manual checks retry and install forwards the of
   assert.deepEqual(structuredClone(calls.at(-1)[1]),{request})
 })
 
+test('GitHub releases show the platform installer or the release page in the update dialog',async()=>{
+  const filename='Diehao-1.0.2-b745c87-windows-x64-setup.exe'
+  const releases='https://github.com/Z-M-Huang/multi-agent-account-manager/releases'
+  const request={version:'1.0.2',downloadUrl:releases+'/download/v1.0.2/'+filename,sha256:'a'.repeat(64),filename}
+  const result={...request,currentVersion:'1.0.1',latestVersion:'1.0.2',hasUpdate:true,
+    releasePageUrl:releases+'/tag/v1.0.2',releaseNotes:'Windows release notes',size:24599950}
+  const calls=[]
+  const app=handlers(['renderUpdateModal','runDownloadAndInstall'],{
+    updateState:{result},snapshot:{platform:'windows'},lastRenderedUpdateStage:null,
+    modalOverlayClass:()=>'',escapeHtml:s=>s,formatBytes:String,
+    t:(s,v)=>s.replace('{0}',v),tHtml:(s,v)=>s.replace('{0}',v),
+    async invoke(command,args){calls.push([command,args]);return {}}
+  })
+  const html=app.renderUpdateModal()
+  assert.match(html,/v1\.0\.1/)
+  assert.match(html,/v1\.0\.2/)
+  assert.match(html,/Windows release notes/)
+  assert.match(html,/id="update-install-btn"/)
+  await app.runDownloadAndInstall()
+  assert.deepEqual(structuredClone(calls),[['download_and_install_update',{request}]])
+  result.hasUpdate=false
+  assert.doesNotMatch(app.renderUpdateModal(),/id="update-install-btn"/)
+  Object.assign(result,{hasUpdate:true,downloadUrl:null,filename:null,sha256:null,size:null})
+  const manual=app.renderUpdateModal()
+  assert.match(manual,/id="update-open-page-btn"/)
+  assert.doesNotMatch(manual,/id="update-install-btn"/)
+  await app.runDownloadAndInstall()
+  assert.equal(calls.length,1)
+})
+
 test('background and forced welfare refresh request only lottery and signed-in wins',async()=>{
   const calls=[]
   const {config}=await loadConfigFromFile({command:'build',mode:'production'})
