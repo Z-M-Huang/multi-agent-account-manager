@@ -4,7 +4,7 @@
 
 Automated publishing is disabled. [Issue #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) tracks production Android signing and upgrade checks. Every PR merged to main, including documentation, triggers verification. Run Build installers manually on main for a dry run. Ordinary verification and dry runs upload nothing. The unsigned Android release APK cannot be installed. A disposable key signs only a copy. macOS uses ad hoc signing, Windows is unsigned and iOS requires self-signing. The browser companion ships separately.
 
-For a manual Windows release, run **Build installers** on `main` with `windows_version` set to the version (e.g. `1.0.2`) and `source` set to the full merge SHA. CI retains only the tested unsigned Windows installer for one day. Verify the commit, version and SHA-256 against the build log before publishing manually. This workflow does not publish a release.
+For a manual Windows release, run **Build installers** on `main` with `windows_version` set to the version (e.g. `1.0.4`) and `source` set to the full merge SHA. CI retains only the tested unsigned Windows installer for one day. Verify the commit, version and SHA-256 against the build log before publishing manually. This workflow does not publish a release.
 
 ## Before activation
 
@@ -25,7 +25,7 @@ FORK_CLEARANCE_SHA256
 
 ## Operate the channel
 
-Source checkouts track upstream 0.9.12. The updater checks the latest published stable release in [this repository](https://github.com/Z-M-Huang/multi-agent-account-manager/releases). If your installed version reports `Wrong stable tag prefix` or still checks upstream, install a build containing this fix manually once.
+Source checkouts track upstream 0.9.15. The updater checks the latest published stable release in [this repository](https://github.com/Z-M-Huang/multi-agent-account-manager/releases). If your installed version reports `Wrong stable tag prefix` or still checks upstream, install a build containing this fix manually once.
 
 - For `v1.0.2` and other `vX.Y.Z` tags, every build compares the version numbers and reads the release notes and packages from GitHub. Use the workflow’s platform filename or a versioned name such as `Diehao-1.0.2-b745c87-windows-x64-setup.exe`. Without a matching package, the app links to the release page. Before installing, the app rechecks the selection. On Windows it verifies the downloaded size and SHA-256 against GitHub. This trusts the repository’s release publishers, who can replace both the installer and its digest, even when the app has signing keys configured.
 - The automated channel uses separate tags such as `fork-v1.0.0` and displays v1.0.0. It requires an immutable release and both signatures described below. A failed signature check stops the update.

@@ -4,7 +4,7 @@
 
 当前未启用自动发布。[问题 #4](https://github.com/Z-M-Huang/multi-agent-account-manager/issues/4) 跟踪 Android 正式签名及升级测试。每个合并到 main 的 PR（含文档）均触发验证。可在 main 手动运行 Build installers。常规验证和试运行均不上传文件，Android 无签名 APK 无法安装，临时密钥只签副本。macOS 使用临时本机签名，Windows 无签名，iOS 需自行签名。浏览器扩展单独打包。
 
-手动发布 Windows 版本时，在 `main` 上运行 **Build installers**，将 `windows_version` 设为版本号（如 `1.0.2`），将 `source` 设为完整的合并提交 SHA。CI 仅保留通过测试的未签名 Windows 安装程序，保留时间为一天。手动发布前，请对照构建日志核实提交、版本和 SHA-256。该工作流不会自动发布版本。
+手动发布 Windows 版本时，在 `main` 上运行 **Build installers**，将 `windows_version` 设为版本号（如 `1.0.4`），将 `source` 设为完整的合并提交 SHA。CI 仅保留通过测试的未签名 Windows 安装程序，保留时间为一天。手动发布前，请对照构建日志核实提交、版本和 SHA-256。该工作流不会自动发布版本。
 
 ## 启用前
 
@@ -25,7 +25,7 @@ FORK_CLEARANCE_SHA256
 
 ## 操作
 
-源码版本跟随上游 0.9.12。更新程序只检查[本仓库](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)最新发布的稳定版。若当前版本提示 `Wrong stable tag prefix` 或仍检查上游版本，请先手动安装一次包含此修复的版本。
+源码版本跟随上游 0.9.15。更新程序只检查[本仓库](https://github.com/Z-M-Huang/multi-agent-account-manager/releases)最新发布的稳定版。若当前版本提示 `Wrong stable tag prefix` 或仍检查上游版本，请先手动安装一次包含此修复的版本。
 
 - 对于 `v1.0.2` 等 `vX.Y.Z` 标签，所有构建均按数字比较版本号，并从 GitHub 读取发布说明和安装包信息。请使用工作流生成的平台文件名，或使用带版本号的文件名，如 `Diehao-1.0.2-b745c87-windows-x64-setup.exe`。没有匹配的安装包时，应用会提供发布页链接。安装前会重新检查所选版本和文件。Windows 客户端还会根据 GitHub 提供的文件大小和 SHA-256 校验下载内容。即使已配置签名公钥，此流程仍信任本仓库的发布者，发布者可以同时替换安装包及其摘要。
 - 自动发布通道使用独立标签，例如 `fork-v1.0.0`，在 GitHub 显示为 v1.0.0。此通道要求发布内容不可变，并验证下文所述的两种签名。签名验证失败时停止更新。
