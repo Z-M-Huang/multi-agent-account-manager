@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::protocol_client::DirectUploadAttachment;
 use base64::Engine as _;
 use calamine::{Data, Reader};
@@ -13,6 +14,7 @@ const MAX_CHARS_TOTAL: usize = 60_000;
 const MAX_SHEETS: usize = 20;
 const MAX_SHEET_ROWS: usize = 400;
 const MAX_SHEET_COLS: usize = 40;
+const XLSB_MIME: &str = "application/vnd.ms-excel.sheet.binary.macroenabled.12";
 
 fn clip_with_notice(text: &str, max_chars: usize) -> String {
   let trimmed = text.trim();
@@ -42,6 +44,7 @@ pub fn is_document_attachment(att: &DirectUploadAttachment) -> bool {
     || mime.contains("spreadsheetml")
     || mime == "application/msword"
     || mime == "application/vnd.ms-excel"
+    || mime == XLSB_MIME
   {
     return true;
   }
@@ -673,6 +676,9 @@ pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
       if archive.by_name("xl/workbook.xml").is_ok() {
         return Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
       }
+      if archive.by_name("xl/workbook.bin").is_ok() {
+        return Some(XLSB_MIME);
+      }
       if archive.by_name("content.xml").is_ok() {
         return Some("application/vnd.oasis.opendocument.spreadsheet");
       }
@@ -744,10 +750,12 @@ pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
   } else if matches!(ext.as_str(), "xlsx" | "xls" | "xlsb" | "ods")
     || mime.contains("spreadsheetml")
     || mime == "application/vnd.ms-excel"
+    || mime == XLSB_MIME
     || matches!(
       sniffed,
       Some(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          | XLSB_MIME
           | "application/vnd.oasis.opendocument.spreadsheet"
       )
     )
@@ -808,7 +816,7 @@ mod tests {
   use std::io::Write;
   use zip::write::SimpleFileOptions;
 
-  fn build_zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+  fn build_zip_bytes(entries: &[(&str, impl AsRef<[u8]>)]) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     {
       let mut writer = zip::ZipWriter::new(&mut cursor);
@@ -816,7 +824,7 @@ mod tests {
       for (name, content) in entries {
         writer.start_file(*name, opts).expect("start zip entry");
         writer
-          .write_all(content.as_bytes())
+          .write_all(content.as_ref())
           .expect("write zip entry");
       }
       writer.finish().expect("finish zip");
@@ -913,6 +921,48 @@ mod tests {
     assert!(extracted.contains("### Sheet: 销售表"));
     assert!(extracted.contains("| 产品 | 销量 |"));
     assert!(extracted.contains("| 叠号 | 42 |"));
+  }
+
+  #[test]
+  fn extracts_xlsb_cells_but_rejects_unrelated_zip_archives() {
+    // A single BrtBundleSh names sheet S and points to relationship rId1.
+    let workbook = b"\x83\x01\0\x8f\x01\0\x9c\x01\x1a\
+      \0\0\0\0\x01\0\0\0\x04\0\0\0r\0I\0d\0\x31\0\x01\0\0\0S\0\
+      \x90\x01\0\x84\x01\0";
+    let rels = br#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.bin"/></Relationships>"#;
+    // BrtWsDim and BrtBeginSheetData, then one BrtCellReal at A1.
+    let mut sheet = vec![0x81, 1, 0, 0x94, 1, 16];
+    sheet.extend([0; 16]);
+    sheet.extend([0x91, 1, 0, 0x05, 16]);
+    sheet.extend([0; 8]);
+    sheet.extend(42f64.to_le_bytes());
+    sheet.extend([0x92, 1, 0, 0x82, 1, 0]);
+    let bytes = build_zip_bytes(&[
+      ("xl/workbook.bin", workbook.as_slice()),
+      ("xl/_rels/workbook.bin.rels", rels),
+      ("xl/worksheets/sheet1.bin", &sheet),
+    ]);
+    let mut att = DirectUploadAttachment {
+      name: "sales.xlsb".to_string(),
+      mime_type: "application/octet-stream".to_string(),
+      data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+      size: bytes.len(),
+      local_path: None,
+      extracted_text: None,
+    };
+    assert_eq!(sniff_mime_from_bytes(&bytes), Some(XLSB_MIME));
+    assert!(format_extracted_documents_block(&[att.clone()]).unwrap().contains("| 42 |"));
+    att.name = "sales".to_string();
+    assert!(extract_attachment_text(&att).unwrap().contains("### Sheet: S"));
+    att.mime_type = XLSB_MIME.to_string();
+    assert!(is_document_attachment(&att));
+
+    let other = build_zip_bytes(&[("readme.txt", "unrelated")]);
+    att.name = "other.xlsb".to_string();
+    att.data_base64 = base64::engine::general_purpose::STANDARD.encode(&other);
+    att.size = other.len();
+    assert_eq!(sniff_mime_from_bytes(&other), Some("application/zip"));
+    assert!(extract_attachment_text(&att).is_none());
   }
 
   #[test]

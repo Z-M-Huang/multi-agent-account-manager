@@ -1,4 +1,15 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use super::*;
+
+fn set_local_account_group(account: &mut AccountRecord, group: Option<&str>) -> bool {
+  if account.group_name.as_deref() == group {
+    return false;
+  }
+  account.group_name = group.map(str::to_owned);
+  let previous = account.group_updated_at_ms.unwrap_or(0);
+  account.group_updated_at_ms = Some(now_ms().max(previous.saturating_add(1)));
+  true
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -306,13 +317,15 @@ impl SessionManager {
         }
       }
 
+      let created_at_ms = now_ms();
       let new_record = AccountRecord {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
         alias,
         account_email: None,
+        group_updated_at_ms: group_name.as_ref().map(|_| created_at_ms),
         group_name,
-        created_at_ms: now_ms(),
+        created_at_ms,
         auto_alias,
         proxy_url,
         proxy_via_relay: effective_via_relay,
@@ -941,9 +954,10 @@ impl SessionManager {
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
     }
-    if let Some(raw_group) = raw_group_name {
-      updated.group_name = crate::storage::normalize_account_group_name(raw_group);
-    }
+    let group_changed = raw_group_name.is_some_and(|raw_group| {
+      let group = crate::storage::normalize_account_group_name(raw_group);
+      set_local_account_group(&mut updated, group.as_deref())
+    });
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
       || updated.proxy_relay_url != locked.store.accounts[index].proxy_relay_url
@@ -961,6 +975,9 @@ impl SessionManager {
     if let Err(err) = locked.persist_metadata() {
       locked.store.accounts[index] = previous;
       return Err(err);
+    }
+    if group_changed {
+      self.mark_store_dirty();
     }
 
     #[cfg(desktop)]
@@ -3444,10 +3461,7 @@ impl SessionManager {
     for acc in &mut locked.store.accounts {
       if key_set.contains(&(acc.provider_id.clone(), acc.uuid.clone())) {
         matched += 1;
-        if acc.group_name != next_group {
-          acc.group_name = next_group.clone();
-          changed = true;
-        }
+        changed |= set_local_account_group(acc, next_group.as_deref());
       }
     }
     if matched == 0 {
@@ -3494,10 +3508,7 @@ impl SessionManager {
       }
       if acc.group_name.as_deref() == Some(target_old.as_str()) {
         matched += 1;
-        if acc.group_name != next_group {
-          acc.group_name = next_group.clone();
-          changed = true;
-        }
+        changed |= set_local_account_group(acc, next_group.as_deref());
       }
     }
     if matched == 0 {

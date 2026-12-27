@@ -2584,6 +2584,7 @@ mod tests {
       alias: "测试号".to_string(),
       account_email: None,
       group_name: None,
+      group_updated_at_ms: None,
       created_at_ms: 0,
       auto_alias: false,
       proxy_url: Some("http://user:pass@127.0.0.1:7890".to_string()),

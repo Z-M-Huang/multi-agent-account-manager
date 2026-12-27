@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
   now_ms, AccountRecord, BrowserBridgeConfig, CloudSyncProvider, ComputerUseSettings,
@@ -2625,6 +2626,7 @@ mod tests {
         alias: "work@example.com".to_string(),
         account_email: None,
         group_name: None,
+        group_updated_at_ms: Some(1700000000000),
         created_at_ms: 1700000000000,
         auto_alias: false,
         proxy_url: None,
@@ -2709,6 +2711,8 @@ mod tests {
     let dec = decrypt_sync_bundle(&encrypted, "pass1234").expect("decrypt ok");
     assert_eq!(dec.accounts.len(), 1);
     assert_eq!(dec.accounts[0].alias, "work@example.com");
+    assert_eq!(dec.accounts[0].group_name, None);
+    assert_eq!(dec.accounts[0].group_updated_at_ms, Some(1700000000000));
     assert_eq!(dec.proxy_pools.len(), 1);
     assert_eq!(dec.proxy_pools[0].proxies, vec!["socks5://127.0.0.1:1080".to_string()]);
     assert_eq!(dec.proxy_pools[0].updated_at_ms, 1700000000000);
@@ -2725,9 +2729,11 @@ mod tests {
 
     let mut legacy_payload = dec;
     legacy_payload.app_config = None;
+    legacy_payload.accounts[0].group_updated_at_ms = None;
     let legacy_enc = encrypt_sync_bundle(&legacy_payload, "pass1234").expect("legacy encrypt");
     let legacy_dec = decrypt_sync_bundle(&legacy_enc, "pass1234").expect("legacy decrypt");
     assert!(legacy_dec.app_config.is_none());
+    assert_eq!(legacy_dec.accounts[0].group_updated_at_ms, None);
   }
 
   #[test]

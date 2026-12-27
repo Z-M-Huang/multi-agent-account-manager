@@ -141,6 +141,22 @@ fn should_accept_incoming_sync_cookie(
   }
 }
 
+fn merge_account_group(existing: &mut AccountRecord, incoming: &AccountRecord, accept_cookie: bool) {
+  let group = incoming.group_name.as_deref().and_then(crate::storage::normalize_account_group_name);
+  let accept = match (incoming.group_updated_at_ms, existing.group_updated_at_ms) {
+    // Legacy snapshots cannot distinguish a removal from an omitted field.
+    (None, None) => group.is_some()
+      && (existing.group_name.is_none() || accept_cookie || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms),
+    // Break simultaneous edits consistently on both devices, preferring a removal.
+    (Some(remote), Some(local)) if remote == local => group < existing.group_name,
+    (remote, local) => remote > local,
+  };
+  if accept {
+    existing.group_name = group;
+    existing.group_updated_at_ms = incoming.group_updated_at_ms;
+  }
+}
+
 fn should_reload_live_view_after_cookie_sync(
   was_authenticated_before_sync: bool,
   has_live_view: bool,
@@ -952,17 +968,7 @@ impl SessionManager {
           {
             existing.account_email = incoming.account_email.clone();
           }
-          let incoming_group = incoming
-            .group_name
-            .as_deref()
-            .and_then(crate::storage::normalize_account_group_name);
-          if incoming_group.is_some()
-            && (existing.group_name.is_none()
-              || accept_cookie
-              || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms)
-          {
-            existing.group_name = incoming_group;
-          }
+          merge_account_group(existing, &incoming, accept_cookie);
           if incoming.created_at_ms > 0
             && (existing.created_at_ms == 0 || incoming.created_at_ms < existing.created_at_ms)
           {
@@ -5580,8 +5586,49 @@ impl SessionManager {
 
 #[cfg(test)]
 mod tests {
-  use super::{should_accept_incoming_sync_cookie, should_reload_live_view_after_cookie_sync};
+  use super::{merge_account_group, should_accept_incoming_sync_cookie, should_reload_live_view_after_cookie_sync};
+  use crate::providers::ProviderId;
+  use crate::session_manager::tests::make_test_account;
   use crate::storage::AuthState;
+
+  #[test]
+  fn group_removal_survives_stale_snapshots_and_newer_logins() {
+    let mut legacy = make_test_account(ProviderId::muse(), "a", "M");
+    let mut local = legacy.clone();
+    local.group_name = Some("Work".into());
+    merge_account_group(&mut local, &legacy, true);
+    assert_eq!(local.group_name.as_deref(), Some("Work"));
+    merge_account_group(&mut legacy, &local, false);
+    assert_eq!(legacy.group_name, local.group_name);
+
+    local.group_updated_at_ms = Some(10);
+    local.auth_updated_at_ms = 100;
+    let mut stale = local.clone();
+    let mut cleared = local.clone();
+    cleared.group_name = None;
+    cleared.group_updated_at_ms = Some(11);
+    cleared.auth_updated_at_ms = 1;
+    merge_account_group(&mut local, &cleared, false);
+    assert_eq!(local.group_name, None);
+    assert_eq!(local.group_updated_at_ms, Some(11));
+
+    stale.auth_updated_at_ms = 200;
+    merge_account_group(&mut local, &stale, true);
+    merge_account_group(&mut local, &legacy, true);
+    assert_eq!(local.group_name, None);
+    assert_eq!(local.group_updated_at_ms, Some(11));
+    stale.group_updated_at_ms = Some(11);
+    merge_account_group(&mut local, &stale, false);
+    merge_account_group(&mut stale, &local, false);
+    assert_eq!(local.group_name, None);
+    assert_eq!(stale.group_name, None);
+
+    stale.group_name = Some("  New  group ".into());
+    stale.group_updated_at_ms = Some(12);
+    merge_account_group(&mut local, &stale, false);
+    assert_eq!(local.group_name.as_deref(), Some("New group"));
+    assert_eq!(local.group_updated_at_ms, Some(12));
+  }
 
   #[test]
   fn should_accept_incoming_sync_cookie_and_skip_live_reload_for_authenticated() {
