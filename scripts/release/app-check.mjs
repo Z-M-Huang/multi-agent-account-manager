@@ -15,7 +15,9 @@ test('fork bundle excludes sponsor and thanks content while retaining community 
   for(const required of ['check_for_updates','download_and_install_update','get_current_lottery','bind_account_email'])
     assert(bundle.includes(required),required)
   assert.doesNotMatch(bundle,/get_sponsors|get_special_thanks|sponsor-btn|topbar-thanks-btn|sponsor-(alipay|wechat|binance)|sp\.imp\.|sponsors?\.(open|proxy_pool_open)|ldjx7\/multi-agent-account-manager\/releases/)
+  assert.doesNotMatch(bundle,/data-sponsor-|sp\.(?:\w+\.)?(?:clk|cpy|imp)\.|hotdist|apply_frontend_hot_update/)
   assert.doesNotMatch(readFileSync('src-tauri/capabilities/manager.json','utf8'),/allow-get-(sponsors|special-thanks)/)
+  assert.doesNotMatch(readFileSync('src-tauri/capabilities/manager.json','utf8'),/frontend-hot-update/)
   assert(!existsSync('.github/workflows/sync-sponsors-readme.yml'))
 })
 
@@ -92,7 +94,9 @@ test('background and forced welfare refresh request only lottery and signed-in w
   const calls=[]
   const {config}=await loadConfigFromFile({command:'build',mode:'production'})
   const snapshot={cloudAccount:{loggedIn:false}}
-  const app=handlers(['syncWelfareAccount','refreshWelfareData'],{
+  const app=handlers(['syncWelfareAccount','refreshWelfareData','maybeTriggerGlobalAlert',
+    'getSeenWinsSet','getMyWinsList','getSeenAnnouncementsSet','loadStringSetStorage'],{
+    SEEN_WINS_KEY:'wins',SEEN_ANNOUNCEMENTS_KEY:'announcements',
     welfareOwner:'',welfareSession:0,
     SHOW_SPONSORS:config.define.SHOW_SPONSORS,snapshot,welfareState:{},
     welfareRefreshInFlight:null,welfareRefreshSeq:0,hasTopbarWelfareEntry:()=>false,
@@ -103,6 +107,28 @@ test('background and forced welfare refresh request only lottery and signed-in w
   snapshot.cloudAccount.loggedIn=true
   await app.refreshWelfareData(true)
   assert.deepEqual(calls,['get_current_lottery','get_current_lottery','get_my_wins'])
+})
+
+test('opening notices fetches them on demand and discards replies after an account switch',async()=>{
+  const calls=[]
+  const snapshot={cloudAccount:{loggedIn:true,userId:'first'}}
+  const welfareState={}
+  const modal={kind:'none'}
+  const pending=Promise.withResolvers()
+  const app=handlers(['openAnnouncementsModal','syncWelfareAccount','markAllAnnouncementsSeen',
+    'getSeenAnnouncementsSet','loadStringSetStorage','saveStringSetStorage','announcementToken'],{
+    snapshot,welfareState,modal,welfareSession:0,welfareOwner:'',welfareRefreshSeq:0,
+    welfareRefreshInFlight:null,SEEN_ANNOUNCEMENTS_KEY:'announcements',
+    async setModal(next){Object.assign(modal,next)},
+    async invoke(command){calls.push(command);return pending.promise}
+  })
+  const opening=app.openAnnouncementsModal()
+  await Promise.resolve()
+  snapshot.cloudAccount.userId='second'
+  pending.resolve({items:[{id:'first-only'}]})
+  await opening
+  assert.deepEqual(calls,['get_announcements'])
+  assert.equal(welfareState.announcements,null)
 })
 
 test('embedded protocol action preserves the draft and disappears without hosts',()=>{

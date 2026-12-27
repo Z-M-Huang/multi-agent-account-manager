@@ -95,20 +95,26 @@ try {
   Invoke-Setup "$app\uninstall.exe" "/S _?=$app" 0
   if ((Test-Path $binary) -or (Test-Path $registration)) { throw 'Uninstall failed' }
   # The ordinary PR dry run is stamped 1.0.0. Exercise this upgrade on the actual release build.
-  if ([version]$env:VERSION -gt [version]'1.0.1') {
-    $previous = "$root\previous.exe"
-    Invoke-WebRequest 'https://github.com/Z-M-Huang/multi-agent-account-manager/releases/download/v1.0.1/Diehao-1.0.1-51d4486-windows-x64-setup.exe' -OutFile $previous
-    if ((Get-FileHash $previous).Hash -ne 'c0574ae5b91ede76f57ae6fa51fea42478082e4876bc83932b586b4f16939d4b') {
-      throw 'Unexpected 1.0.1 installer digest'
-    }
-    $app = "$root\Previous Version\Diehao"
+  $releases = 'https://github.com/Z-M-Huang/multi-agent-account-manager/releases/download'
+  $fixtures = @(
+    @{ version = '1.0.1'; commit = '51d4486'; sha256 = 'c0574ae5b91ede76f57ae6fa51fea42478082e4876bc83932b586b4f16939d4b' }
+    @{ version = '1.0.3'; commit = '600a154'; sha256 = '3d677c516e375fbf8db880f838213c7680f1c283a8bb022b60325eaaf7c0481b' }
+  )
+  foreach ($fixture in $fixtures) {
+    $fromVersion = $fixture.version
+    if ([version]$env:VERSION -le [version]$fromVersion) { continue }
+    $previous = "$root\previous-$fromVersion.exe"
+    $filename = "Diehao-$fromVersion-$($fixture.commit)-windows-x64-setup.exe"
+    Invoke-WebRequest "$releases/v$fromVersion/$filename" -OutFile $previous
+    if ((Get-FileHash $previous).Hash -ne $fixture.sha256) { throw "Unexpected $fromVersion installer digest" }
+    $app = "$root\Previous Version $fromVersion\Diehao"
     $binary = "$app\multi-agent-account-manager.exe"
     Invoke-Setup $previous "/S /D=$app" 0
-    if ((Get-ItemProperty $registration).DisplayVersion -ne '1.0.1') { throw 'Expected installed 1.0.1' }
+    if ((Get-ItemProperty $registration).DisplayVersion -ne $fromVersion) { throw "Expected installed $fromVersion" }
     $original = (Get-FileHash $binary).Hash
-    Test-Upgrade 'fork-1.0.1'
+    Test-Upgrade "fork-$fromVersion"
     Invoke-Setup "$app\uninstall.exe" "/S _?=$app" 0
-    if ((Test-Path $binary) -or (Test-Path $registration)) { throw 'Upgraded 1.0.1 uninstall failed' }
+    if ((Test-Path $binary) -or (Test-Path $registration)) { throw "Upgraded $fromVersion uninstall failed" }
   }
   Invoke-Setup $installer "/S /D=$root\clean" 0
   Invoke-Setup "$root\clean\uninstall.exe" "/S _?=$root\clean" 0
