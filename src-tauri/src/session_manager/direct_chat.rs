@@ -5181,54 +5181,54 @@ impl SessionManager {
             && !is_negative_approval_decision(&clean_decision)
             && crate::desktop_tools::parse_desktop_action_blocks(&final_text).is_empty()
           {
-            let muse_sid = if muse_session_mode == "main" {
-              None
-            } else {
-              reply_thread_url
-                .as_deref()
-                .or(bound_thread_url.as_deref())
-                .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
-                .or_else(|| {
-                  approval
-                    .conversation_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                })
-            };
-            let is_choice_card = final_text.contains("[[muse_options]]")
-              || crate::protocol_muse::muse_text_asks_user_choice(&final_text);
-            if (muse_session_mode == "main" || muse_sid.is_some()) && !is_choice_card {
-              let total_media_count = {
-                let locked = mgr.inner.lock().await;
-                locked
-                  .store
-                  .group_chats
-                  .iter()
-                  .find(|g| g.id == gid)
-                  .and_then(|g| g.messages.iter().find(|m| m.id == mid))
-                  .map(|m| m.media.len())
-                  .unwrap_or(cached_media_count)
-              };
-              let wants_async = crate::protocol_muse::muse_text_promises_async_media(&final_text)
-                || (total_media_count == 0
-                  && crate::protocol_muse::muse_text_mentions_media_kind(&final_text).is_some());
-              let max_watch_secs = if wants_async { 720 } else { 180 };
-              mgr.spawn_group_muse_followup_watcher(
-                &app_handle,
-                gid.clone(),
-                member_key.uuid.clone(),
-                mid.clone(),
-                muse_sid,
-                reply.request_node_id,
-                final_text.clone(),
-                Some(approval.approval_id.clone()),
-                max_watch_secs,
-                proxy_url.clone(),
-                cookie_header.clone(),
-              );
-            }
+      let muse_sid = if muse_session_mode == "main" {
+        None
+      } else {
+        reply_thread_url
+          .as_deref()
+          .or(bound_thread_url.as_deref())
+          .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+          .or_else(|| {
+            approval
+              .conversation_id
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .map(ToString::to_string)
+          })
+      };
+      let is_choice_card = final_text.contains("[[muse_options]]")
+        || crate::protocol_muse::muse_text_asks_user_choice(&final_text);
+      if (muse_session_mode == "main" || muse_sid.is_some()) && !is_choice_card {
+        let total_media_count = {
+          let locked = mgr.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == gid)
+            .and_then(|g| g.messages.iter().find(|m| m.id == mid))
+            .map(|m| m.media.len())
+            .unwrap_or(cached_media_count)
+        };
+        let wants_async = crate::protocol_muse::muse_text_promises_async_media(&final_text)
+          || (total_media_count == 0
+            && crate::protocol_muse::muse_text_mentions_media_kind(&final_text).is_some());
+        let max_watch_secs = if wants_async { 720 } else { 180 };
+        mgr.spawn_group_muse_followup_watcher(
+          &app_handle,
+          gid.clone(),
+          member_key.uuid.clone(),
+          mid.clone(),
+          muse_sid,
+          reply.request_node_id,
+          final_text.clone(),
+          Some(approval.approval_id.clone()),
+          max_watch_secs,
+          proxy_url.clone(),
+          cookie_header.clone(),
+        );
+      }
           }
           let mut workflow_resume_mid = mid.clone();
           if !member_key.provider_id.is_external() {

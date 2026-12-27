@@ -2685,17 +2685,6 @@ fn merge_distinct_text_segment(target: &mut String, segment: &str) {
   }
 }
 
-fn reply_id(message: &Value) -> Option<&str> {
-  message.get("reply_id")?.as_str().map(str::trim).filter(|id| !id.is_empty())
-}
-
-fn matches_reply_turn(message: &Value, target_id: Option<&str>, in_time_window: bool) -> bool {
-  match (target_id.map(str::trim).filter(|id| !id.is_empty()), reply_id(message)) {
-    (Some(target), Some(actual)) => actual == target,
-    _ => in_time_window,
-  }
-}
-
 fn find_assistant_reply_in_recent(
   messages: &[Value],
   question_id: Option<&str>,
@@ -2718,8 +2707,11 @@ fn find_assistant_reply_in_recent(
         continue;
       }
     }
+    let reply_id = msg.get("reply_id").and_then(|v| v.as_str()).unwrap_or("");
     let create_time = msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
-    if matches_reply_turn(msg, question_id, create_time >= started_sec.saturating_sub(2)) {
+    let matches_qid = question_id.is_some_and(|q| !q.is_empty() && reply_id == q);
+    let matches_time = create_time >= started_sec.saturating_sub(2);
+    if matches_qid || matches_time {
       let txt = extract_text_from_message_obj(msg);
       merge_distinct_text_segment(&mut merged_text, &txt);
       collect_xiaodou_media_from_value(msg, &mut all_media, 0);
@@ -2757,10 +2749,6 @@ pub async fn fetch_latest_reply_for_thread(
       return ProtocolOutcome::FallbackWebView("意外的审批状态".to_string());
     }
   };
-  latest_reply_from_snapshot(snap, thread_url)
-}
-
-fn latest_reply_from_snapshot(snap: RecentConvSnapshot, thread_url: Option<&str>) -> ProtocolOutcome<ProtocolReply> {
   let target_cid = thread_url.and_then(parse_xiaodou_conv_id_from_thread_url);
   let candidates: Vec<&Value> = snap
     .messages
@@ -2786,7 +2774,11 @@ fn latest_reply_from_snapshot(snap: RecentConvSnapshot, thread_url: Option<&str>
   else {
     return ProtocolOutcome::FallbackWebView("未在小豆会话中找到可同步的回复".to_string());
   };
-  let newest_rid = reply_id(newest);
+  let newest_rid = newest
+    .get("reply_id")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
   let newest_ts = newest
     .get("create_time")
     .and_then(|v| v.as_i64())
@@ -2794,13 +2786,13 @@ fn latest_reply_from_snapshot(snap: RecentConvSnapshot, thread_url: Option<&str>
   let mut merged_text = String::new();
   let mut all_media: Vec<GroupMediaAttachment> = Vec::new();
   for m in candidates {
+    let rid = m.get("reply_id").and_then(|v| v.as_str()).map(str::trim);
     let ts = m.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
-    let in_time_window = if newest_ts == 0 {
-      newest_rid.is_none()
-    } else {
-      ts >= newest_ts.saturating_sub(15)
+    let same_turn = match newest_rid {
+      Some(nr) => rid == Some(nr) || (newest_ts > 0 && ts >= newest_ts.saturating_sub(15)),
+      None => newest_ts == 0 || ts >= newest_ts.saturating_sub(15),
     };
-    if !matches_reply_turn(m, newest_rid, in_time_window) {
+    if !same_turn {
       continue;
     }
     let txt = extract_text_from_message_obj(m);
@@ -4098,36 +4090,6 @@ pub async fn verify_sms_login(
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn recovery_and_polling_keep_adjacent_replies_separate() {
-    let snap = RecentConvSnapshot {
-      conversation_id: "chat1".into(),
-      section_id: String::new(),
-      bot_id: String::new(),
-      messages: vec![
-        json!({"user_type":2, "conversation_id":"chat1", "reply_id":"q2", "create_time":50, "content":"first part"}),
-        json!({"user_type":2, "conversation_id":"chat1", "create_time":60, "content":"too old"}),
-        json!({"user_type":2, "conversation_id":"chat1", "reply_id":"q1", "create_time":99,
-               "content":"other turn", "video_url":"https://example.org/old.mp4"}),
-        json!({"user_type":2, "conversation_id":"chat1", "reply_id":" ", "create_time":100, "content":"fragment"}),
-        json!({"user_type":2, "conversation_id":"chat1", "reply_id":"q2", "create_time":101,
-               "content":"last part", "video_url":"https://example.org/new.mp4"}),
-        json!({"user_type":2, "conversation_id":"chat2", "reply_id":"q2", "create_time":102, "content":"other chat"}),
-        json!({"user_type":1, "conversation_id":"chat1", "create_time":103, "content":"question"}),
-      ],
-    };
-    let (text, media) = find_assistant_reply_in_recent(&snap.messages, Some("q2"), Some("chat1"), 100).unwrap();
-    assert_eq!(text, "first part\n\nfragment\n\nlast part");
-    assert_eq!(media.len(), 1);
-    assert_eq!(media[0].url, "https://example.org/new.mp4");
-    let ProtocolOutcome::Ok(reply) = latest_reply_from_snapshot(snap, Some("chat1")) else {
-      panic!("expected the latest reply");
-    };
-    assert_eq!(reply.text, text);
-    assert_eq!(reply.media.len(), 1);
-    assert_eq!(reply.media[0].url, media[0].url);
-  }
 
   #[test]
   fn extract_session_picks_valid_cookie() {

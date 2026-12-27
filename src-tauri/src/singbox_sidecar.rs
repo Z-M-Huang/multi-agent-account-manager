@@ -1,4 +1,3 @@
-// Modified by Z-M-Huang for the independent Diehao fork.
 use crate::storage::{ProxyPool, SubscriptionNode};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -4351,7 +4350,6 @@ default            192.168.1.1        UGScIg                en0
       alias: "A45".to_string(),
       account_email: None,
       group_name: None,
-      group_updated_at_ms: None,
       created_at_ms: 0,
       auto_alias: false,
       proxy_url: None,

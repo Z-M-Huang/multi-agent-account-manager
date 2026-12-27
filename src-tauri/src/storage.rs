@@ -1082,9 +1082,6 @@ pub struct AccountRecord {
   pub account_email: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub group_name: Option<String>,
-  // A timestamp without a group name records an explicit removal for sync.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub group_updated_at_ms: Option<u64>,
   pub created_at_ms: u64,
   #[serde(default)]
   pub auto_alias: bool,
@@ -2383,10 +2380,6 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("group_name"))
         .and_then(|v| v.as_str())
         .and_then(normalize_account_group_name);
-      let group_updated_at_ms = item_obj
-        .get("groupUpdatedAtMs")
-        .or_else(|| item_obj.get("group_updated_at_ms"))
-        .and_then(|v| v.as_u64());
       let video_quota_cooldown_until_ms = item_obj
         .get("videoQuotaCooldownUntilMs")
         .or_else(|| item_obj.get("video_quota_cooldown_until_ms"))
@@ -2399,7 +2392,6 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         alias,
         account_email,
         group_name,
-        group_updated_at_ms,
         created_at_ms,
         auto_alias,
         proxy_url,
@@ -4872,16 +4864,13 @@ mod tests {
           "providerId": "muse",
           "uuid": "22222222-2222-4222-8222-222222222222",
           "alias": "A2",
-          "group_name": "   ",
-          "groupUpdatedAtMs": 1234
+          "group_name": "   "
         }
       ]
     });
     let (store, _) = migrate_from_value(val).expect("migrate groupName");
     assert_eq!(store.accounts[0].group_name.as_deref(), Some("客户端 A"));
-    assert_eq!(store.accounts[0].group_updated_at_ms, None);
     assert_eq!(store.accounts[1].group_name, None);
-    assert_eq!(store.accounts[1].group_updated_at_ms, Some(1234));
   }
 
   #[test]

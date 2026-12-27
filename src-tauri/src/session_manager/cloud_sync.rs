@@ -24,45 +24,6 @@ fn accepts_events(source: &WebDavConfig, cfg: &WebDavConfig, mode: EventPull, co
 }
 
 #[tokio::test]
-async fn cloud_reset_drains_transfers_and_rejects_stale_work() {
-  let dir = tempfile::tempdir().unwrap();
-  let manager = SessionManager::new(dir.path().to_owned());
-  let source = WebDavConfig {
-    provider: CloudSyncProvider::SelfHosted,
-    url: "https://sync.example.test".into(),
-    auth_token: "fixture".into(),
-    sync_passphrase: "before".into(),
-    auto_sync_enabled: true,
-    sync_realtime_enabled: true,
-    ..Default::default()
-  };
-  manager.inner.lock().await.store.settings.webdav = source.clone();
-  let manual = manager.lock_manual_cloud_transfer().await.unwrap();
-  let event = manager.lock_event_push(&source).await.unwrap();
-  let mut reset = std::pin::pin!(manager.lock_cloud_reset());
-  assert!(futures_util::poll!(&mut reset).is_pending());
-  drop(event);
-  assert!(futures_util::poll!(&mut reset).is_pending());
-  drop(manual);
-  let resetting = reset.await;
-  assert!(manager.lock_manual_cloud_transfer().await.is_err());
-  assert!(manager.try_auto_cloud_transfer().await.is_none());
-  let mut queued = std::pin::pin!(manager.lock_event_push(&source));
-  assert!(futures_util::poll!(&mut queued).is_pending());
-  manager.inner.lock().await.store.settings.webdav.sync_passphrase = "after".into();
-  drop(resetting);
-  assert!(queued.await.is_none());
-  let (automatic, fresh) = manager.try_auto_cloud_transfer().await.unwrap();
-  assert_eq!(fresh.sync_passphrase, "after");
-  assert!(manager.lock_event_push(&fresh).await.is_some());
-  let mut reset = std::pin::pin!(manager.lock_cloud_reset());
-  assert!(futures_util::poll!(&mut reset).is_pending());
-  drop(automatic);
-  drop(reset.await);
-  assert!(manager.lock_manual_cloud_transfer().await.is_ok());
-}
-
-#[tokio::test]
 async fn delayed_sync_events_respect_account_and_preferences() {
   let source = WebDavConfig {
     provider: CloudSyncProvider::SelfHosted,
@@ -138,22 +99,6 @@ fn should_accept_incoming_sync_cookie(
       incoming_ts > existing_ts || (incoming_ts == 0 && existing_ts == 0)
     }
     AuthState::Unknown => incoming_ts >= existing_ts || existing_ts == 0,
-  }
-}
-
-fn merge_account_group(existing: &mut AccountRecord, incoming: &AccountRecord, accept_cookie: bool) {
-  let group = incoming.group_name.as_deref().and_then(crate::storage::normalize_account_group_name);
-  let accept = match (incoming.group_updated_at_ms, existing.group_updated_at_ms) {
-    // Legacy snapshots cannot distinguish a removal from an omitted field.
-    (None, None) => group.is_some()
-      && (existing.group_name.is_none() || accept_cookie || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms),
-    // Break simultaneous edits consistently on both devices, preferring a removal.
-    (Some(remote), Some(local)) if remote == local => group < existing.group_name,
-    (remote, local) => remote > local,
-  };
-  if accept {
-    existing.group_name = group;
-    existing.group_updated_at_ms = incoming.group_updated_at_ms;
   }
 }
 
@@ -968,7 +913,17 @@ impl SessionManager {
           {
             existing.account_email = incoming.account_email.clone();
           }
-          merge_account_group(existing, &incoming, accept_cookie);
+          let incoming_group = incoming
+            .group_name
+            .as_deref()
+            .and_then(crate::storage::normalize_account_group_name);
+          if incoming_group.is_some()
+            && (existing.group_name.is_none()
+              || accept_cookie
+              || incoming.auth_updated_at_ms >= existing.auth_updated_at_ms)
+          {
+            existing.group_name = incoming_group;
+          }
           if incoming.created_at_ms > 0
             && (existing.created_at_ms == 0 || incoming.created_at_ms < existing.created_at_ms)
           {
@@ -2476,35 +2431,6 @@ impl SessionManager {
     Ok(res)
   }
 
-  // Manual requests already carry a passphrase. Do not queue one behind a reset.
-  // Always take the reset lock before the snapshot lock, never in reverse order.
-  async fn lock_manual_cloud_transfer(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-    let _admission = self.cloud_reset_lock.try_read()
-      .map_err(|_| "正在重置端到端加密口令，请稍后重试".to_string())?;
-    tokio::time::timeout(std::time::Duration::from_secs(3), self.webdav_sync_lock.lock())
-      .await
-      .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())
-  }
-
-  async fn lock_cloud_reset(
-    &self,
-  ) -> (tokio::sync::RwLockWriteGuard<'_, ()>, tokio::sync::MutexGuard<'_, ()>) {
-    let reset = self.cloud_reset_lock.write().await;
-    let transfer = self.webdav_sync_lock.lock().await;
-    (reset, transfer)
-  }
-
-  // Snapshot the settings under the transfer lock, after any debounce or reset.
-  async fn try_auto_cloud_transfer(&self) -> Option<(tokio::sync::MutexGuard<'_, ()>, WebDavConfig)> {
-    let guard = self.webdav_sync_lock.try_lock().ok()?;
-    let locked = self.inner.lock().await;
-    let cfg = &locked.store.settings.webdav;
-    if !locked.conflicts.is_empty() || !cfg.auto_sync_enabled || cfg.sync_passphrase.trim().len() < 4 {
-      return None;
-    }
-    Some((guard, cfg.clone()))
-  }
-
   pub async fn push_cloud_sync(
     &self,
     app: &AppHandle,
@@ -2514,25 +2440,14 @@ impl SessionManager {
     account_keys: Option<Vec<String>>,
     include_full_config: bool,
   ) -> Result<crate::sync_bundle::CloudSyncPushResult, String> {
-    let guard = self.lock_manual_cloud_transfer().await?;
-    self
-      .push_cloud_sync_locked(&guard, app, cfg, passphrase, include_proxy, account_keys, include_full_config)
-      .await
-  }
-
-  #[allow(clippy::too_many_arguments)]
-  async fn push_cloud_sync_locked(
-    &self,
-    _transfer: &tokio::sync::MutexGuard<'_, ()>,
-    app: &AppHandle,
-    cfg: crate::sync_bundle::CloudSyncRequestConfig,
-    passphrase: String,
-    include_proxy: bool,
-    account_keys: Option<Vec<String>>,
-    include_full_config: bool,
-  ) -> Result<crate::sync_bundle::CloudSyncPushResult, String> {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, false)?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    let _guard = tokio::time::timeout(
+      std::time::Duration::from_secs(3),
+      self.webdav_sync_lock.lock(),
+    )
+    .await
+    .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())?;
     if cfg.provider == CloudSyncProvider::SelfHosted {
       self
         .ensure_self_hosted_media_blobs_uploaded(app, &cfg.url, &cfg.auth_token, &passphrase)
@@ -2589,7 +2504,12 @@ impl SessionManager {
   ) -> Result<ImportSyncBundleResponse, String> {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, true)?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
-    let _guard = self.lock_manual_cloud_transfer().await?;
+    let _guard = tokio::time::timeout(
+      std::time::Duration::from_secs(3),
+      self.webdav_sync_lock.lock(),
+    )
+    .await
+    .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())?;
     let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
     let payload = Self::decrypt_sync_bundle_async(encrypted, passphrase.clone()).await?;
     crate::observability::record_feature("sync.pull");
@@ -3106,9 +3026,16 @@ impl SessionManager {
   }
 
   pub(crate) async fn run_cloud_auto_pull(self: &Arc<Self>, app: &AppHandle, is_startup: bool) -> bool {
-    let Some((_guard, cfg)) = self.try_auto_cloud_transfer().await else {
-      return false;
+    let cfg = {
+      let locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return false;
+      }
+      locked.store.settings.webdav.clone()
     };
+    if !cfg.auto_sync_enabled || cfg.sync_passphrase.trim().len() < 4 {
+      return false;
+    }
     if is_startup && !cfg.auto_pull_on_startup {
       return false;
     }
@@ -3123,6 +3050,9 @@ impl SessionManager {
       return false;
     }
     let prefix = if is_startup { "启动" } else { "恢复" };
+    let Ok(_guard) = self.webdav_sync_lock.try_lock() else {
+      return false;
+    };
     let encrypted = match crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await {
       Ok(data) => data,
       Err(err) => {
@@ -3222,20 +3152,19 @@ impl SessionManager {
     app: &AppHandle,
     trigger: CloudAutoPushTrigger,
   ) -> CloudAutoPushOutcome {
-    if trigger == CloudAutoPushTrigger::Dirty {
-      tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
     let cur_ver = self.store_mutation_version.load(Ordering::SeqCst);
     let pushed_ver = self.last_pushed_mutation_version.load(Ordering::SeqCst);
     if trigger != CloudAutoPushTrigger::Immediate && (cur_ver == 0 || cur_ver == pushed_ver) {
       return CloudAutoPushOutcome::Skipped;
     }
-    let Some((_guard, cfg)) = self.try_auto_cloud_transfer().await else {
-      return CloudAutoPushOutcome::Skipped;
+    let cfg = {
+      let locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return CloudAutoPushOutcome::Skipped;
+      }
+      locked.store.settings.webdav.clone()
     };
-    if trigger == CloudAutoPushTrigger::Dirty
-      && (cfg.provider != CloudSyncProvider::SelfHosted || !cfg.sync_realtime_enabled)
-    {
+    if !cfg.auto_sync_enabled || cfg.sync_passphrase.trim().len() < 4 {
       return CloudAutoPushOutcome::Skipped;
     }
     let req_cfg = crate::sync_bundle::CloudSyncRequestConfig::from_webdav_config(&cfg);
@@ -3287,6 +3216,13 @@ impl SessionManager {
       }
     }
 
+    if trigger == CloudAutoPushTrigger::Dirty {
+      tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+
+    let Ok(_guard) = self.webdav_sync_lock.try_lock() else {
+      return CloudAutoPushOutcome::Skipped;
+    };
     let record_outcome = |outcome: &CloudAutoPushOutcome| {
       const BACKOFF_STEPS_SECS: [u64; 5] = [30, 60, 120, 300, 600];
       let mut st = self
@@ -3705,13 +3641,6 @@ impl SessionManager {
     }
   }
 
-  async fn lock_event_push(&self, source: &WebDavConfig) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-    let guard = self.cloud_reset_lock.read().await;
-    let locked = self.inner.lock().await;
-    accepts_events(source, &locked.store.settings.webdav, EventPull::Realtime, !locked.conflicts.is_empty())
-      .then_some(guard)
-  }
-
   pub(crate) fn spawn_self_hosted_event_push(
     app: &AppHandle,
     cfg: &crate::storage::WebDavConfig,
@@ -3743,12 +3672,11 @@ impl SessionManager {
     }
     let app_clone = app.clone();
     let rt_clone = Arc::clone(rt);
-    let source = cfg.clone();
+    let url = cfg.url.clone();
+    let token = cfg.auth_token.clone();
+    let passphrase = cfg.sync_passphrase.clone();
     let event_id = Uuid::new_v4().hyphenated().to_string();
     tauri::async_runtime::spawn(async move {
-      let Some(mgr) = app_clone.try_state::<Arc<SessionManager>>() else { return };
-      let Some(_guard) = mgr.lock_event_push(&source).await else { return };
-      let (url, token, passphrase) = (source.url, source.auth_token, source.sync_passphrase);
       if let Some(ref data_dir) = app_data_dir {
         match &mut payload {
           crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert { message, .. }
@@ -4964,7 +4892,6 @@ impl SessionManager {
     push_local_now: bool,
   ) -> Result<ManagerSnapshot, String> {
     let trimmed = crate::sync_bundle::validate_sync_passphrase(&new_passphrase)?;
-    let (_reset, transfer) = self.lock_cloud_reset().await;
     let (url, token, username, device_id) = {
       let locked = self.inner.lock().await;
       let w = &locked.store.settings.webdav;
@@ -5045,7 +4972,7 @@ impl SessionManager {
         sync_realtime_enabled: next_cfg.sync_realtime_enabled,
       };
       self
-        .push_cloud_sync_locked(&transfer, app, req_cfg, trimmed, include_proxy, None, include_full)
+        .push_cloud_sync(app, req_cfg, trimmed, include_proxy, None, include_full)
         .await
         .map(|_| ())
     } else {
@@ -5586,49 +5513,8 @@ impl SessionManager {
 
 #[cfg(test)]
 mod tests {
-  use super::{merge_account_group, should_accept_incoming_sync_cookie, should_reload_live_view_after_cookie_sync};
-  use crate::providers::ProviderId;
-  use crate::session_manager::tests::make_test_account;
+  use super::{should_accept_incoming_sync_cookie, should_reload_live_view_after_cookie_sync};
   use crate::storage::AuthState;
-
-  #[test]
-  fn group_removal_survives_stale_snapshots_and_newer_logins() {
-    let mut legacy = make_test_account(ProviderId::muse(), "a", "M");
-    let mut local = legacy.clone();
-    local.group_name = Some("Work".into());
-    merge_account_group(&mut local, &legacy, true);
-    assert_eq!(local.group_name.as_deref(), Some("Work"));
-    merge_account_group(&mut legacy, &local, false);
-    assert_eq!(legacy.group_name, local.group_name);
-
-    local.group_updated_at_ms = Some(10);
-    local.auth_updated_at_ms = 100;
-    let mut stale = local.clone();
-    let mut cleared = local.clone();
-    cleared.group_name = None;
-    cleared.group_updated_at_ms = Some(11);
-    cleared.auth_updated_at_ms = 1;
-    merge_account_group(&mut local, &cleared, false);
-    assert_eq!(local.group_name, None);
-    assert_eq!(local.group_updated_at_ms, Some(11));
-
-    stale.auth_updated_at_ms = 200;
-    merge_account_group(&mut local, &stale, true);
-    merge_account_group(&mut local, &legacy, true);
-    assert_eq!(local.group_name, None);
-    assert_eq!(local.group_updated_at_ms, Some(11));
-    stale.group_updated_at_ms = Some(11);
-    merge_account_group(&mut local, &stale, false);
-    merge_account_group(&mut stale, &local, false);
-    assert_eq!(local.group_name, None);
-    assert_eq!(stale.group_name, None);
-
-    stale.group_name = Some("  New  group ".into());
-    stale.group_updated_at_ms = Some(12);
-    merge_account_group(&mut local, &stale, false);
-    assert_eq!(local.group_name.as_deref(), Some("New group"));
-    assert_eq!(local.group_updated_at_ms, Some(12));
-  }
 
   #[test]
   fn should_accept_incoming_sync_cookie_and_skip_live_reload_for_authenticated() {

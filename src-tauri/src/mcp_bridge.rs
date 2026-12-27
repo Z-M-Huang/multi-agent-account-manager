@@ -5,7 +5,7 @@ use crate::browser_bridge::generate_bridge_token;
 use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
 use crate::session_manager::SessionManager;
 use crate::storage::{
-  default_local_mcp_port, AccountKey, AccountRecord, AuthState, ComputerUseApprovalMode, GroupReplyStatus,
+  default_local_mcp_port, AccountRecord, AuthState, ComputerUseApprovalMode, GroupReplyStatus,
   LocalMcpServerConfig, LocalMcpStatus, McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
 };
 use base64::Engine as _;
@@ -1082,56 +1082,56 @@ fn sanitize_account_for_mcp(acc: &AccountRecord, provider_name: &str) -> Value {
   })
 }
 
-fn resolve_target_account(
-  accounts: &[AccountRecord],
-  externals: &[crate::storage::ExternalAgentRecord],
+fn resolve_target_account<'a>(
+  accounts: &'a [AccountRecord],
   account_uuid: Option<&str>,
   alias: Option<&str>,
   provider_id: Option<&str>,
-) -> Result<(AccountKey, String), String> {
-  let provider = provider_id.map(str::trim).filter(|p| !p.is_empty());
-  let matches_provider = |pid: &str| provider.is_none_or(|p| pid.eq_ignore_ascii_case(p));
-  let mut external = externals.iter()
-    .map(|e| (e.account_key(), e.name.as_str()))
-    .filter(|(key, _)| {
-      !crate::storage::is_local_brain_channel_key(key)
-        && (matches_provider("external") || matches_provider(key.provider_id.as_str()))
-    });
-  let protocol_target = |a: &AccountRecord| AccountKey {
-    provider_id: a.provider_id.clone(),
-    uuid: a.uuid.clone(),
-  };
+) -> Result<&'a AccountRecord, String> {
   if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
-    if let Some((key, name)) = external.find(|(key, _)| key.uuid == uid) {
-      return Ok((key, name.to_owned()));
-    }
-    return accounts.iter()
+    return accounts
+      .iter()
       .find(|a| a.uuid == uid)
-      .map(|a| (protocol_target(a), a.alias.clone()))
       .ok_or_else(|| format!("未找到 UUID 为「{uid}」的账号"));
   }
-  let protocol = accounts.iter().filter(|a| matches_provider(a.provider_id.as_str()));
   if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
     let lower = name.to_lowercase();
-    // Keep the external-first tie break within each match quality.
-    let mut targets = external.chain(protocol.map(|a| (protocol_target(a), a.alias.as_str())));
-    return targets
-      .clone()
-      .find(|(_, candidate)| candidate.to_lowercase() == lower)
-      .or_else(|| targets.find(|(_, candidate)| candidate.to_lowercase().contains(&lower)))
-      .map(|(key, name)| (key, name.to_owned()))
+    if let Some(acc) = accounts.iter().find(|a| {
+      a.alias.to_lowercase() == lower
+        && provider_id
+          .map(str::trim)
+          .filter(|p| !p.is_empty())
+          .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+          .unwrap_or(true)
+    }) {
+      return Ok(acc);
+    }
+    return accounts
+      .iter()
+      .find(|a| a.alias.to_lowercase().contains(&lower))
       .ok_or_else(|| format!("未找到别名匹配「{name}」的账号"));
   }
-  if provider.is_some() {
-    if let Some((key, name)) = external.next() {
-      return Ok((key, name.to_owned()));
-    }
+  let mut candidates: Vec<&AccountRecord> = accounts
+    .iter()
+    .filter(|a| supports_direct_chat_provider(a.provider_id.as_str()))
+    .filter(|a| {
+      provider_id
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+        .unwrap_or(true)
+    })
+    .filter(|a| a.auth_state != AuthState::LoggedOut)
+    .collect();
+  if candidates.is_empty() {
+    return Err("未找到可用的在线账号，请先在叠号中登录账号".to_string());
   }
-  protocol
-    .filter(|a| supports_direct_chat_provider(a.provider_id.as_str()) && a.auth_state != AuthState::LoggedOut)
-    .min_by_key(|a| (a.auth_state != AuthState::Authenticated, a.quota_percent.unwrap_or(50)))
-    .map(|a| (protocol_target(a), a.alias.clone()))
-    .ok_or_else(|| "未找到可用的在线账号，请先在叠号中登录账号".to_string())
+  candidates.sort_by_key(|a| {
+    let online_rank = if a.auth_state == AuthState::Authenticated { 0u8 } else { 1u8 };
+    let used_pct = a.quota_percent.unwrap_or(50);
+    (online_rank, used_pct)
+  });
+  Ok(candidates[0])
 }
 
 fn load_local_attachments_for_mcp(
@@ -1458,17 +1458,26 @@ async fn execute_diehao_mcp_tool_with_exclude(
       {
         return Err("不能递归调用内置大脑自身".to_string());
       }
-      let (target, target_alias) = resolve_target_account(
-        &snap_before.accounts, &snap_before.external_agents, uid_arg, alias_arg, pid_arg,
-      )?;
-      if crate::storage::is_local_brain_channel_key(&target) {
-        return Err("不能递归调用内置大脑自身".to_string());
-      }
-      if exclude_key == Some(&target) {
+      let (pid, target_uuid, target_alias) =
+        if let Some(ext) =
+          resolve_external_target_account(&snap_before.external_agents, uid_arg, alias_arg, pid_arg)
+        {
+          let ek = ext.account_key();
+          (ek.provider_id.as_str().to_string(), ext.id.clone(), ext.name.clone())
+        } else {
+          let acc = resolve_target_account(&snap_before.accounts, uid_arg, alias_arg, pid_arg)?;
+          let ak = crate::storage::AccountKey {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+          };
+          if crate::storage::is_local_brain_channel_key(&ak) {
+            return Err("不能递归调用内置大脑自身".to_string());
+          }
+          (acc.provider_id.as_str().to_string(), acc.uuid.clone(), acc.alias.clone())
+        };
+      if exclude_key.is_some_and(|ex| ex.provider_id.as_str() == pid && ex.uuid == target_uuid) {
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
-      let pid = target.provider_id.as_str().to_string();
-      let target_uuid = target.uuid;
       let attachments = load_local_attachments_for_mcp(args)?;
       let prev_ids: std::collections::HashSet<String> = snap_before
         .cue_direct_chats
@@ -1774,6 +1783,55 @@ async fn execute_diehao_mcp_tool_with_exclude(
     }
     other => Err(format!("未知的叠号 MCP 工具: {other}")),
   }
+}
+
+fn resolve_external_target_account<'a>(
+  externals: &'a [crate::storage::ExternalAgentRecord],
+  account_uuid: Option<&str>,
+  alias: Option<&str>,
+  provider_id: Option<&str>,
+) -> Option<&'a crate::storage::ExternalAgentRecord> {
+  let pf = provider_id.map(str::trim).filter(|s| !s.is_empty());
+  let matches_pf = |ext: &crate::storage::ExternalAgentRecord| -> bool {
+    match pf {
+      None => true,
+      Some(p) => {
+        p.eq_ignore_ascii_case("external")
+          || ext.account_key().provider_id.as_str().eq_ignore_ascii_case(p)
+      }
+    }
+  };
+  let eligible = |ext: &&crate::storage::ExternalAgentRecord| -> bool {
+    !crate::storage::is_local_brain_channel_key(&ext.account_key()) && matches_pf(ext)
+  };
+  if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+    return externals
+      .iter()
+      .filter(eligible)
+      .find(|e| e.id == uid);
+  }
+  if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+    let lower = name.to_lowercase();
+    return externals
+      .iter()
+      .filter(eligible)
+      .find(|e| e.name.to_lowercase() == lower)
+      .or_else(|| {
+        externals
+          .iter()
+          .filter(eligible)
+          .find(|e| e.name.to_lowercase().contains(&lower))
+      });
+  }
+  if let Some(p) = pf {
+    if p.eq_ignore_ascii_case("api")
+      || p.eq_ignore_ascii_case("cli")
+      || p.eq_ignore_ascii_case("external")
+    {
+      return externals.iter().filter(eligible).next();
+    }
+  }
+  None
 }
 
 fn shared_brain_task_map() -> &'static LocalMcpTaskMap {
@@ -2490,31 +2548,6 @@ mod tests {
   use super::*;
 
   #[test]
-  fn account_routing_prefers_exact_aliases_across_providers() {
-    let accounts = serde_json::from_value::<Vec<AccountRecord>>(json!([
-      {"providerId": "hark", "uuid": "h", "alias": "Research API Plus", "createdAtMs": 0},
-      {"providerId": "muse", "uuid": "m", "alias": "Research", "createdAtMs": 0}
-    ])).unwrap();
-    let agents = serde_json::from_value::<Vec<crate::storage::ExternalAgentRecord>>(json!([
-      {"kind": "openai_api", "id": crate::storage::local_brain_channel_uuid(), "name": "Research"},
-      {"kind": "openai_api", "id": "e", "name": "Research API"}
-    ])).unwrap();
-    let route = |uuid: Option<&str>, alias: Option<&str>, provider: Option<&str>| {
-      resolve_target_account(&accounts, &agents, uuid, alias, provider).map(|(key, _)| key.uuid)
-    };
-    assert_eq!(route(None, Some("  RESEARCH "), None).unwrap(), "m");
-    assert_eq!(route(None, Some("research api"), None).unwrap(), "e");
-    assert_eq!(route(None, Some("research"), Some("external")).unwrap(), "e");
-    assert_eq!(route(None, Some("research"), Some("Hark")).unwrap(), "h");
-    assert!(route(None, Some("research"), Some("cli")).is_err());
-    assert_eq!(route(Some("h"), Some("Research"), None).unwrap(), "h");
-    assert_eq!(route(Some("e"), Some("Research"), None).unwrap(), "e");
-    assert!(route(Some("missing"), Some("Research"), None).is_err());
-    assert_eq!(route(None, None, Some("api")).unwrap(), "e");
-    assert_eq!(route(None, None, None).unwrap(), "h");
-  }
-
-  #[test]
   fn mcp_tool_namespacing_sanitizes_and_deduplicates() {
     let mut used = HashMap::new();
     let cfg = McpServerConfig {
@@ -2584,7 +2617,6 @@ mod tests {
       alias: "测试号".to_string(),
       account_email: None,
       group_name: None,
-      group_updated_at_ms: None,
       created_at_ms: 0,
       auto_alias: false,
       proxy_url: Some("http://user:pass@127.0.0.1:7890".to_string()),

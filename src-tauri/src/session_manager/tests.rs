@@ -33,7 +33,6 @@
       alias: alias.to_string(),
       account_email: None,
       group_name: None,
-      group_updated_at_ms: None,
       created_at_ms: 1,
       auto_alias: false,
       proxy_url: None,
@@ -2755,11 +2754,6 @@
     assert_eq!(snap.accounts[0].group_name.as_deref(), Some("工作组"));
     assert_eq!(snap.accounts[1].group_name, None);
     assert_eq!(snap.accounts[2].group_name.as_deref(), Some("工作组"));
-    let assigned = snap.accounts[0].group_updated_at_ms.unwrap();
-    let cue_assigned = snap.accounts[2].group_updated_at_ms.unwrap();
-    assert_eq!(snap.accounts[1].group_updated_at_ms, None);
-    let unchanged = mgr.batch_set_account_group(&keys, Some("工作组")).await.unwrap();
-    assert_eq!(unchanged.accounts[0].group_updated_at_ms, Some(assigned));
 
     let snap = mgr
       .rename_account_group("工作组", Some("主力组"), Some("muse"))
@@ -2767,9 +2761,6 @@
       .expect("provider scoped rename");
     assert_eq!(snap.accounts[0].group_name.as_deref(), Some("主力组"));
     assert_eq!(snap.accounts[2].group_name.as_deref(), Some("工作组"));
-    let renamed = snap.accounts[0].group_updated_at_ms.unwrap();
-    assert!(renamed > assigned);
-    assert_eq!(snap.accounts[2].group_updated_at_ms, Some(cue_assigned));
 
     let snap = mgr
       .rename_account_group("主力组", None, None)
@@ -2777,8 +2768,6 @@
       .expect("dissolve group");
     assert_eq!(snap.accounts.len(), 3);
     assert_eq!(snap.accounts[0].group_name, None);
-    let dissolved = snap.accounts[0].group_updated_at_ms.unwrap();
-    assert!(dissolved > renamed);
 
     let snap = mgr
       .batch_set_account_group(&[keys[1].clone()], Some("   "))
@@ -2786,15 +2775,6 @@
       .expect("clear group");
     assert_eq!(snap.accounts[2].group_name, None);
     assert_eq!(snap.accounts.len(), 3);
-    let cleared = snap.accounts[2].group_updated_at_ms.unwrap();
-    assert!(cleared > cue_assigned);
-
-    drop(mgr);
-    let saved = SessionManager::new(temp_dir.clone()).get_snapshot().await;
-    assert_eq!(saved.accounts[0].group_name, None);
-    assert_eq!(saved.accounts[0].group_updated_at_ms, Some(dissolved));
-    assert_eq!(saved.accounts[2].group_name, None);
-    assert_eq!(saved.accounts[2].group_updated_at_ms, Some(cleared));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
