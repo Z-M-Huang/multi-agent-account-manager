@@ -3420,6 +3420,13 @@ impl SessionManager {
         return false;
       };
       let message = &group.messages[message_index];
+      let (status, error_opt, pending_approval) = match (watcher, pending_approval) {
+        (Some(watcher), Some(Some(approval))) => {
+          let (status, error, pending) = watcher.approval_for_sender(message.sender.as_ref(), approval);
+          (status, Some(error), Some(pending))
+        }
+        (_, pending) => (status, error_opt, pending),
+      };
       let has_dispatch = status == GroupReplyStatus::Done && message.task.as_ref().is_some_and(|task| {
         matches!(task.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
           && message.hop_depth < task.commander_round_limit.unwrap_or(group.max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS))

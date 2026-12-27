@@ -8,6 +8,7 @@ impl SessionManager {
     app: &AppHandle,
     group_id: &str,
     member_key: &AccountKey,
+    member_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     msg_id: &str,
     user_msg_id: &str,
     raw_user_content: &str,
@@ -634,7 +635,7 @@ impl SessionManager {
         active_cookie_header = next_cookie;
         switched_from_alias = Some(orig_member_alias.clone());
         switched_to_alias = Some(next_alias);
-        let _switch_channel_guard = self.acquire_account_protocol_channel(&active_muse_key).await;
+        self.switch_account_protocol_channel(member_guard, &active_muse_key).await;
         let muse_group_title = format!("叠号群聊 · {group_name}");
         let (next_initial, next_resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
           &active_muse_key,
@@ -894,7 +895,7 @@ impl SessionManager {
               msg_id,
               GroupReplyStatus::Error,
               partial_opt,
-              Some(Some("切换后的备用账号需要网页端授权确认，请先打开该账号完成确认后重试".to_string())),
+              Some(Some(MUSE_FALLBACK_APPROVAL_ERROR.to_string())),
               true,
             )
             .await;
@@ -993,6 +994,10 @@ impl SessionManager {
             )
             .await;
           return Some(None);
+        }
+        // A CVM fallback uses the original member's webview.
+        if switched_to_alias.is_some() {
+          self.switch_account_protocol_channel(member_guard, &base_key).await;
         }
         self
           .update_group_message_state(
@@ -1263,7 +1268,7 @@ impl SessionManager {
       }
     };
 
-    let member_guard = if matches!(&transport, ResolvedMemberTransport::WebView { .. }) {
+    let mut member_guard = if matches!(&transport, ResolvedMemberTransport::WebView { .. }) {
       let member_lock = {
         let mut locked = self.inner.lock().await;
         Arc::clone(locked.group_member_locks.entry(base_account_key(member_key)).or_default())
@@ -1304,6 +1309,7 @@ impl SessionManager {
             app,
             group_id,
             member_key,
+            &mut member_guard,
             msg_id,
             user_msg_id,
             raw_user_content,

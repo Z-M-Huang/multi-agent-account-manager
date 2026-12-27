@@ -2,6 +2,30 @@
   use super::*;
   use crate::storage::save_store_atomic;
 
+  #[tokio::test]
+  async fn muse_fallback_waits_for_the_target_without_holding_the_original_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(dir.path().to_owned());
+    let a = AccountKey { provider_id: ProviderId::muse(), uuid: "a".into() };
+    let b = AccountKey { provider_id: ProviderId::muse(), uuid: "b".into() };
+    let mut first = manager.acquire_account_protocol_channel(&a).await;
+    let mut second = manager.acquire_account_protocol_channel(&b).await;
+    let lock_a = Arc::clone(tokio::sync::OwnedMutexGuard::mutex(first.as_ref().unwrap()));
+    let lock_b = Arc::clone(tokio::sync::OwnedMutexGuard::mutex(second.as_ref().unwrap()));
+    let switch = manager.switch_account_protocol_channel(&mut first, &b);
+    tokio::pin!(switch);
+    assert!(futures_util::poll!(&mut switch).is_pending());
+    assert!(lock_a.try_lock().is_ok());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+      tokio::join!(&mut switch, manager.switch_account_protocol_channel(&mut second, &a));
+    }).await.unwrap();
+    assert!(lock_a.try_lock().is_err());
+    assert!(lock_b.try_lock().is_err());
+    drop(second);
+    assert!(lock_a.try_lock().is_ok());
+    assert!(lock_b.try_lock().is_err());
+  }
+
   pub(super) fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
     AccountRecord {
       provider_id,

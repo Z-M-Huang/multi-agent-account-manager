@@ -41,6 +41,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub const APP_TITLE: &str = "Diehao";
+const MUSE_FALLBACK_APPROVAL_ERROR: &str =
+  "切换后的备用账号需要网页端授权确认，请先打开该账号完成确认后重试";
 const MAX_GROUP_MEMBERS: usize = 30;
 const BROWSER_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
@@ -1161,6 +1163,7 @@ pub struct SessionManager {
   auth_sync_push_seq: AtomicU64,
   last_resume_pull_ms: AtomicU64,
   last_events_resume_pull_ms: AtomicU64,
+  cloud_reset_lock: tokio::sync::RwLock<()>,
   webdav_sync_lock: tokio::sync::Mutex<()>,
   cloud_push_state: std::sync::Mutex<CloudAutoPushState>,
   sync_cookie_cache: std::sync::Mutex<HashMap<String, Vec<crate::platform::ImportedCookieSpec>>>,
@@ -1344,6 +1347,7 @@ impl SessionManager {
       auth_sync_push_seq: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
       last_events_resume_pull_ms: AtomicU64::new(0),
+      cloud_reset_lock: tokio::sync::RwLock::new(()),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
       cloud_push_state: std::sync::Mutex::new(CloudAutoPushState::default()),
       sync_cookie_cache: std::sync::Mutex::new(HashMap::new()),
@@ -1478,6 +1482,16 @@ impl SessionManager {
       Arc::clone(locked.group_member_locks.entry(base_account_key(key)).or_default())
     };
     Some(lock.lock_owned().await)
+  }
+
+  async fn switch_account_protocol_channel(
+    &self,
+    current: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+    next: &AccountKey,
+  ) {
+    // Two turns can switch in opposite directions. Never wait with the previous lock held.
+    drop(current.take());
+    *current = self.acquire_account_protocol_channel(next).await;
   }
 
   #[allow(dead_code)]

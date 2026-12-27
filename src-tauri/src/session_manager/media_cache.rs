@@ -15,6 +15,19 @@ pub(super) struct MuseWatcher<'a> {
 }
 
 impl MuseWatcher<'_> {
+  pub(super) fn approval_for_sender(
+    &self,
+    sender: Option<&AccountKey>,
+    approval: DirectApprovalRequest,
+  ) -> (GroupReplyStatus, Option<String>, Option<DirectApprovalRequest>) {
+    // The group approval resolver uses the message sender's credentials.
+    if sender.is_some_and(|key| key.provider_id.is_muse() && key.uuid == self.key.0) {
+      (GroupReplyStatus::WaitingApproval, None, Some(approval))
+    } else {
+      (GroupReplyStatus::Error, Some(MUSE_FALLBACK_APPROVAL_ERROR.into()), None)
+    }
+  }
+
   // Acquire after the async store lock. Keep ownership through the message
   // mutation so cancellation or replacement cannot race a queued event.
   pub(super) fn claim<'a>(
@@ -24,6 +37,26 @@ impl MuseWatcher<'_> {
     let map = watchers.lock().ok()?;
     map.get(self.key)?.same_channel(self.sender).then_some(map)
   }
+}
+
+#[test]
+fn delayed_muse_approval_requires_the_message_senders_account() {
+  let key = ("fallback".to_string(), "group".to_string());
+  let (sender, _) = tokio::sync::watch::channel(false);
+  let watcher = MuseWatcher { key: &key, sender: &sender };
+  let approval: DirectApprovalRequest = serde_json::from_value(serde_json::json!({
+    "provider": "muse", "approvalId": "approval", "summary": "Confirm"
+  })).unwrap();
+  let mut member = AccountKey { provider_id: ProviderId::muse(), uuid: "original".into() };
+  assert_eq!(
+    watcher.approval_for_sender(Some(&member), approval.clone()),
+    (GroupReplyStatus::Error, Some(MUSE_FALLBACK_APPROVAL_ERROR.into()), None)
+  );
+  member.uuid = key.0.clone();
+  assert_eq!(
+    watcher.approval_for_sender(Some(&member), approval.clone()),
+    (GroupReplyStatus::WaitingApproval, None, Some(approval))
+  );
 }
 
 #[test]

@@ -3371,7 +3371,7 @@ impl SessionManager {
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
         res = async {
-          let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
+          let mut channel_guard = mgr.acquire_account_protocol_channel(&key).await;
           let initial_outcome = if key.provider_id.is_hark() {
             let hark_prompt = context_prompt.as_deref().unwrap_or(&content);
             crate::protocol_hark::send_and_poll_reply(
@@ -3464,6 +3464,7 @@ impl SessionManager {
               effective_cookie_header = next_cookie;
               switched_from_alias = Some(orig_alias.clone());
               switched_to_alias = Some(next_alias);
+              mgr.switch_account_protocol_channel(&mut channel_guard, &effective_key).await;
               muse_res = mgr
                 .send_muse_protocol_with_tracking(
                   &effective_key,
@@ -3807,7 +3808,7 @@ impl SessionManager {
                 &assistant_msg_id,
                 GroupReplyStatus::Error,
                 partial_opt,
-                Some(Some("切换后的备用账号需要网页端授权确认，请先打开该账号完成确认后重试".to_string())),
+                Some(Some(MUSE_FALLBACK_APPROVAL_ERROR.to_string())),
                 None,
                 None,
                 Some(None),

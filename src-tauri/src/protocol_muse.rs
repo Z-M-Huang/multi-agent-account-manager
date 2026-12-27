@@ -8380,22 +8380,11 @@ async fn fetch_matching_pending_approval_ext(
     session_id,
     allow_newly_appeared_any_session,
   );
-  if let Some(ref req) = picked {
-    if matched_cross_session {
-      let id_prefix: String = req.approval_id.chars().take(8).collect();
-      let sid_count = all
-        .iter()
-        .find(|i| i.request.approval_id == req.approval_id)
-        .map(|i| i.session_ids.len())
-        .unwrap_or(0);
-      let hint = req.display_hint.as_deref().unwrap_or("-");
-      let msg = format!(
-        "matched cross-session approval id={id_prefix} session_id_count={sid_count} hint={hint}"
-      );
-      eprintln!("[muse-approval] {msg}");
-      crate::observability::log_event("INFO", "muse.approval", &msg);
-    }
-  } else if allow_newly_appeared_any_session && !all.is_empty() {
+  if matched_cross_session {
+    let msg = "matched cross-session approval";
+    eprintln!("[muse-approval] {msg}");
+    crate::observability::log_event("INFO", "muse.approval", msg);
+  } else if picked.is_none() && allow_newly_appeared_any_session && !all.is_empty() {
     let in_baseline = all
       .iter()
       .filter(|i| baseline_other_ids.contains(&i.request.approval_id))

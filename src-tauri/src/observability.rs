@@ -1,3 +1,4 @@
+// Modified by Z-M-Huang for the independent Diehao fork.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -23,7 +24,6 @@ static PANIC_HOOK_ONCE: Once = Once::new();
 
 struct ObservabilityState {
   app_data_dir: PathBuf,
-  session_salt: String,
   log_lock: Mutex<VecDeque<String>>,
   feature_counts: Mutex<HashMap<String, u32>>,
 }
@@ -388,7 +388,7 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
   lines_out.join("\n")
 }
 
-fn daily_rotating_telemetry_id(salt: &str, now_ms: u64) -> String {
+fn daily_rotating_telemetry_id(salt: &Uuid, now_ms: u64) -> String {
   let utc_day = now_ms / 86_400_000;
   let mut hasher = Sha256::new();
   hasher.update(format!("diehao-telemetry-day-v1:{salt}:{utc_day}").as_bytes());
@@ -441,12 +441,10 @@ fn install_panic_hook_once() {
 pub fn init(app_data_dir: PathBuf) {
   let _ = fs::create_dir_all(&app_data_dir);
   let _ = STATE.get_or_init(|| {
-    let session_salt = Uuid::new_v4().hyphenated().to_string();
     let log_path = app_data_dir.join(LOG_FILE_NAME);
     let initial_ring = load_recent_lines_from_disk(&log_path);
     ObservabilityState {
       app_data_dir,
-      session_salt,
       log_lock: Mutex::new(initial_ring),
       feature_counts: Mutex::new(HashMap::new()),
     }
@@ -455,10 +453,9 @@ pub fn init(app_data_dir: PathBuf) {
 }
 
 pub fn get_install_id() -> String {
-  STATE
-    .get()
-    .map(|s| daily_rotating_telemetry_id(&s.session_salt, now_ms()))
-    .unwrap_or_else(|| daily_rotating_telemetry_id("uninitialized", now_ms()))
+  // Diagnostics may request an ID before the log directory is initialized.
+  static SESSION_SALT: OnceLock<Uuid> = OnceLock::new();
+  daily_rotating_telemetry_id(SESSION_SALT.get_or_init(Uuid::new_v4), now_ms())
 }
 
 pub fn set_telemetry_enabled(enabled: bool) {
@@ -683,7 +680,7 @@ pub async fn flush_telemetry_once(
     .map_err(|e| format!("创建遥测 HTTP 客户端失败: {e}"))?;
 
   let req = client.post(&url).json(&json!({
-    "installId": daily_rotating_telemetry_id(&st.session_salt, now_ms()),
+    "installId": get_install_id(),
     "platform": normalized_platform_name(),
     "arch": std::env::consts::ARCH,
     "osVersion": os_info_label(),
@@ -807,7 +804,6 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
     let dir = std::env::temp_dir().join(format!("maam-obs-test-{}", Uuid::new_v4().simple()));
     let st = ObservabilityState {
       app_data_dir: dir.clone(),
-      session_salt: Uuid::new_v4().hyphenated().to_string(),
       log_lock: Mutex::new(VecDeque::new()),
       feature_counts: Mutex::new(HashMap::new()),
     };
@@ -848,10 +844,11 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
       let _guard = TELEMETRY_TEST_LOCK.lock().unwrap();
       assert!(!TELEMETRY_ENABLED.load(Ordering::Relaxed));
     }
-    let id1 = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000);
-    let id1_same_day = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000 + 3_600_000);
-    let id2_next_day = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000 + 86_400_000);
-    let id_other_salt = daily_rotating_telemetry_id("salt-b", 1_700_000_000_000);
+    let session = Uuid::new_v4();
+    let id1 = daily_rotating_telemetry_id(&session, 1_700_000_000_000);
+    let id1_same_day = daily_rotating_telemetry_id(&session, 1_700_000_000_000 + 3_600_000);
+    let id2_next_day = daily_rotating_telemetry_id(&session, 1_700_000_000_000 + 86_400_000);
+    let id_other_salt = daily_rotating_telemetry_id(&Uuid::new_v4(), 1_700_000_000_000);
     assert_eq!(id1, id1_same_day);
     assert_ne!(id1, id2_next_day);
     assert_ne!(id1, id_other_salt);
